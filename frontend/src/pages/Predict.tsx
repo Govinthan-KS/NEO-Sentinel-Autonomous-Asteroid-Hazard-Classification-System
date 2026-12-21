@@ -8,6 +8,7 @@ import { ShapBars, type ShapFeature } from '@/components/ui/ShapBars';
 import { NumberInput } from '@/components/ui/NumberInput';
 import { showSuccessToast, showInfoToast, showWarningToast, handleApiError } from '@/utils/toast';
 import { useAuth } from '@/context/AuthContext';
+import { RefreshCw, AlertTriangle } from 'lucide-react';
 
 interface TelemetryForm {
   absolute_magnitude_h: number;
@@ -21,18 +22,21 @@ interface TelemetryForm {
 const PRESETS = [
   { label: 'Benign small NEO', values: { absolute_magnitude_h: 24.1, estimated_diameter_min_km: 0.02, estimated_diameter_max_km: 0.045, relative_velocity_kmph: 18500, miss_distance_km: 42000000, orbiting_body: 'Earth' } },
   { label: 'Borderline case', values: { absolute_magnitude_h: 19.8, estimated_diameter_min_km: 0.28, estimated_diameter_max_km: 0.63, relative_velocity_kmph: 41200, miss_distance_km: 4200000, orbiting_body: 'Earth' } },
-  { label: 'Apophis-like', values: { absolute_magnitude_h: 16.9, estimated_diameter_min_km: 0.31, estimated_diameter_max_km: 0.68, relative_velocity_kmph: 30700, miss_distance_km: 380000, orbiting_body: 'Earth' } },
+  { label: 'Apophis-like', values: { absolute_magnitude_h: 19.7, estimated_diameter_min_km: 0.31, estimated_diameter_max_km: 0.68, relative_velocity_kmph: 30700, miss_distance_km: 380000, orbiting_body: 'Earth' } },
   { label: 'Chicxulub scale', values: { absolute_magnitude_h: 14.5, estimated_diameter_min_km: 10.0, estimated_diameter_max_km: 12.0, relative_velocity_kmph: 72000, miss_distance_km: 50000, orbiting_body: 'Earth' } },
   { label: 'High velocity rock', values: { absolute_magnitude_h: 22.0, estimated_diameter_min_km: 0.1, estimated_diameter_max_km: 0.2, relative_velocity_kmph: 150000, miss_distance_km: 10000000, orbiting_body: 'Earth' } },
   { label: 'Deep space flyby', values: { absolute_magnitude_h: 26.0, estimated_diameter_min_km: 0.01, estimated_diameter_max_km: 0.03, relative_velocity_kmph: 5000, miss_distance_km: 150000000, orbiting_body: 'Earth' } },
 ];
+
+const PREDICT_TIMEOUT_MS = 20000;
 
 export function Predict() {
   const { session } = useAuth();
   const [form, setForm] = useState<TelemetryForm>(PRESETS[1].values);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  
+  const [coldStartWaking, setColdStartWaking] = useState(false);
+
   // Results
   const [prediction, setPrediction] = useState<{
     isHazardous: boolean;
@@ -41,6 +45,8 @@ export function Predict() {
     anomalyScore: number | null;
   } | null>(null);
   const [explanations, setExplanations] = useState<ShapFeature[] | null>(null);
+  const [baseValue, setBaseValue] = useState<number | null>(null);
+  const [outputSpace, setOutputSpace] = useState<string | null>(null);
 
   const handleRunClassification = async () => {
     if (loading) {
@@ -49,12 +55,18 @@ export function Predict() {
     }
     setLoading(true);
     setError(null);
+    setColdStartWaking(false);
     setPrediction(null);
     setExplanations(null);
+    setBaseValue(null);
+    setOutputSpace(null);
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), PREDICT_TIMEOUT_MS);
 
     try {
       const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:7860';
-      
+
       const payload = {
         absolute_magnitude_h: Number(form.absolute_magnitude_h),
         estimated_diameter_min_km: Number(form.estimated_diameter_min_km),
@@ -71,36 +83,34 @@ export function Predict() {
         headers['Authorization'] = `Bearer ${session.access_token}`;
       }
 
-      const [predictRes, explainRes] = await Promise.all([
-        fetch(`${baseUrl}/predict`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(payload)
-        }),
-        fetch(`${baseUrl}/explain`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(payload)
-        })
-      ]);
+      const predictRes = await fetch(`${baseUrl}/predict?include_explanation=true`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      });
 
-      if (!predictRes.ok || !explainRes.ok) {
-        const failedRes = !predictRes.ok ? predictRes : explainRes;
-        const errorData = await failedRes.json().catch(() => null);
-        
-        if (failedRes.status === 422 && errorData?.detail && Array.isArray(errorData.detail)) {
+      if (!predictRes.ok) {
+        const errorData = await predictRes.json().catch(() => null);
+
+        if (predictRes.status === 422 && errorData?.detail && Array.isArray(errorData.detail)) {
           const issues = errorData.detail.map((err: any) => {
             const field = err.loc[err.loc.length - 1];
-            return `${field.replace(/_/g, ' ')} (${err.msg})`;
+            return `${String(field ?? 'request').replace(/_/g, ' ')} (${err.msg})`;
           }).join(', ');
-          throw new Error(`Invalid Input: ${issues}`);
+          throw Object.assign(new Error(`Invalid Input: ${issues}`), { status: predictRes.status });
         }
-        
-        throw new Error(errorData?.message || errorData?.detail || 'Failed to fetch prediction or explanation from backend.');
+
+        const msg =
+          errorData?.message ||
+          errorData?.detail ||
+          (predictRes.status === 503
+            ? 'Inference engine is waking up or temporarily degraded. Please retry shortly.'
+            : 'Failed to fetch prediction from backend.');
+        throw Object.assign(new Error(msg), { status: predictRes.status });
       }
 
       const predictData = await predictRes.json();
-      const explainData = await explainRes.json();
 
       setPrediction({
         isHazardous: predictData.is_hazardous,
@@ -109,19 +119,35 @@ export function Predict() {
         anomalyScore: predictData.anomaly_score
       });
 
-      if (explainData.explanations) {
+      if (Array.isArray(predictData.explanations)) {
         setExplanations(
-          explainData.explanations.map((e: any) => ({
-            name: e.feature_name,
-            value: e.shap_contribution
+          predictData.explanations.map((e: any) => ({
+            name: e.feature_name ?? e.name,
+            value: e.shap_contribution ?? e.value
           }))
         );
       }
-      showSuccessToast('Classification Complete', 'Prediction and SHAP explanations generated successfully.');
+      setBaseValue(typeof predictData.base_value === 'number' ? predictData.base_value : null);
+      setOutputSpace(typeof predictData.output_space === 'string' ? predictData.output_space : null);
+
+      showSuccessToast(
+        'Classification Complete',
+        Array.isArray(predictData.explanations) ? 'Prediction and SHAP explanation available.' : 'Prediction available. SHAP is temporarily unavailable.'
+      );
     } catch (err: any) {
-      setError(err.message || 'An unknown error occurred.');
+      if (err?.name === 'AbortError' || [502, 503, 504].includes(err?.status)) {
+        setColdStartWaking(true);
+        setError(
+          err?.name === 'AbortError'
+            ? 'Inference request timed out while the backend may be waking from a cold start.'
+            : err.message
+        );
+      } else {
+        setError(err.message || 'An unknown error occurred.');
+      }
       handleApiError(err);
     } finally {
+      clearTimeout(timeoutId);
       setLoading(false);
     }
   };
@@ -138,7 +164,7 @@ export function Predict() {
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-[400px_1fr] gap-6 items-start">
-          
+
           {/* Telemetry Input Form */}
           <GlassCard className="p-7 lg:sticky lg:top-[100px]">
             <div className="mb-6 p-4 rounded-xl bg-[rgba(163,230,53,0.08)] border border-[rgba(163,230,53,0.3)] shadow-[0_0_20px_rgba(163,230,53,0.05)]">
@@ -157,8 +183,8 @@ export function Predict() {
             <div className="text-xs font-semibold text-muted-secondary tracking-[0.06em] uppercase mb-3">Quick scenarios</div>
             <div className="flex gap-2 flex-wrap mb-6">
               {PRESETS.map((p, i) => (
-                <button 
-                  key={i} 
+                <button
+                  key={i}
                   onClick={() => {
                     setForm(p.values);
                     showInfoToast('Preset Loaded', `Loaded values for ${p.label}.`);
@@ -173,48 +199,48 @@ export function Predict() {
             <div className="flex flex-col gap-4">
               <label className="flex flex-col gap-1.5">
                 <span className="text-xs text-muted-secondary">Absolute Magnitude (H)</span>
-                <NumberInput 
-                  step={0.1} 
-                  value={form.absolute_magnitude_h} 
+                <NumberInput
+                  step={0.1}
+                  value={form.absolute_magnitude_h}
                   onChange={v => setForm({...form, absolute_magnitude_h: v as number})}
                 />
               </label>
               <label className="flex flex-col gap-1.5">
                 <span className="text-xs text-muted-secondary">Estimated Diameter Min (km)</span>
-                <NumberInput 
-                  step={0.001} 
-                  value={form.estimated_diameter_min_km} 
+                <NumberInput
+                  step={0.001}
+                  value={form.estimated_diameter_min_km}
                   onChange={v => setForm({...form, estimated_diameter_min_km: v as number})}
                 />
               </label>
               <label className="flex flex-col gap-1.5">
                 <span className="text-xs text-muted-secondary">Estimated Diameter Max (km)</span>
-                <NumberInput 
-                  step={0.001} 
-                  value={form.estimated_diameter_max_km} 
+                <NumberInput
+                  step={0.001}
+                  value={form.estimated_diameter_max_km}
                   onChange={v => setForm({...form, estimated_diameter_max_km: v as number})}
                 />
               </label>
               <label className="flex flex-col gap-1.5">
                 <span className="text-xs text-muted-secondary">Relative Velocity (km/h)</span>
-                <NumberInput 
-                  step={1} 
-                  value={form.relative_velocity_kmph} 
+                <NumberInput
+                  step={1}
+                  value={form.relative_velocity_kmph}
                   onChange={v => setForm({...form, relative_velocity_kmph: v as number})}
                 />
               </label>
               <label className="flex flex-col gap-1.5">
                 <span className="text-xs text-muted-secondary">Miss Distance (km)</span>
-                <NumberInput 
-                  step={1000} 
-                  value={form.miss_distance_km} 
+                <NumberInput
+                  step={1000}
+                  value={form.miss_distance_km}
                   onChange={v => setForm({...form, miss_distance_km: v as number})}
                 />
               </label>
               <label className="flex flex-col gap-1.5">
                 <span className="text-xs text-muted-secondary">Orbiting Body</span>
-                <input 
-                  type="text" 
+                <input
+                  type="text"
                   value={form.orbiting_body}
                   readOnly
                   disabled
@@ -222,7 +248,7 @@ export function Predict() {
                 />
               </label>
 
-              <button 
+              <button
                 onClick={handleRunClassification}
                 className={`mt-2 min-h-[44px] p-3.5 rounded-xl flex items-center justify-center gap-2 bg-gradient-to-br from-[rgba(90,200,250,0.25)] to-[rgba(163,230,53,0.18)] border border-[rgba(150,190,255,0.4)] shadow-[0_0_24px_rgba(90,200,250,0.15)] text-text-primary font-bold text-sm hover:scale-[1.02] active:scale-[0.98] transition-all ${loading ? 'opacity-50 cursor-wait pointer-events-auto' : ''}`}
               >
@@ -239,7 +265,30 @@ export function Predict() {
 
           {/* Results Panel */}
           <div className="flex flex-col gap-5">
-            {error && (
+            {coldStartWaking && (
+              <GlassCard className="p-5 border-[rgba(255,180,84,0.4)] bg-[rgba(255,180,84,0.08)] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-start gap-3">
+                  <AlertTriangle size={20} className="text-anomaly-amber shrink-0 mt-0.5" />
+                  <div>
+                    <h3 className="font-bold text-anomaly-amber text-sm mb-1">
+                      Inference Service Waking / Degraded
+                    </h3>
+                    <p className="text-xs text-[#eef3ff]/90 leading-relaxed">
+                      {error || 'The prediction service is warming up from a cold start or temporarily degraded.'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleRunClassification}
+                  className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-[rgba(255,180,84,0.18)] border border-[rgba(255,180,84,0.45)] text-xs font-mono font-semibold text-anomaly-amber hover:bg-[rgba(255,180,84,0.28)] transition-colors shrink-0"
+                >
+                  <RefreshCw size={14} /> Retry
+                </button>
+              </GlassCard>
+            )}
+
+            {error && !coldStartWaking && (
               <GlassCard className="p-6 border-hazard-red/50 bg-hazard-red/10 text-hazard-red">
                 <h3 className="font-bold mb-1">Classification Failed</h3>
                 <p className="text-sm opacity-90">{error}</p>
@@ -264,8 +313,8 @@ export function Predict() {
             {prediction && !loading && (
               <>
                 {/* Verdict Card */}
-                <div 
-                  className={`p-6 sm:p-[30px] rounded-[20px] border shadow-[0_0_40px_rgba(0,0,0,0.1)] flex flex-col sm:flex-row items-center justify-between gap-6 sm:gap-[30px] text-center sm:text-left transition-colors`}
+                <div
+                  className="p-6 sm:p-[30px] rounded-[20px] border shadow-[0_0_40px_rgba(0,0,0,0.1)] flex flex-col sm:flex-row items-center justify-between gap-6 sm:gap-[30px] text-center sm:text-left transition-colors"
                   style={{
                     backgroundColor: prediction.isHazardous ? 'rgba(255,84,112,0.09)' : 'rgba(163,230,53,0.07)',
                     borderColor: prediction.isHazardous ? 'rgba(255,84,112,0.35)' : 'rgba(163,230,53,0.3)',
@@ -273,33 +322,36 @@ export function Predict() {
                   }}
                 >
                   <div>
-                    <div 
+                    <div
                       className="font-mono text-[11px] tracking-[0.14em] uppercase mb-2.5"
                       style={{ color: prediction.isHazardous ? 'var(--hazard-red)' : 'var(--accent-lime)' }}
                     >
                       Classification Result
                     </div>
-                    <div className="text-[32px] font-bold text-text-primary mb-2">
-                      {prediction.isHazardous ? 'POTENTIALLY HAZARDOUS' : 'SAFE!'}
+                    <div className="text-[26px] sm:text-[30px] font-bold text-text-primary mb-2">
+                      {prediction.isHazardous ? 'PREDICTED POTENTIALLY HAZARDOUS' : 'PREDICTED NON-HAZARDOUS'}
                     </div>
-                    <div className="text-sm text-[#c7d3ee]">
+                    <div className="text-sm text-[#c7d3ee] mb-1.5">
                       Confidence <span className="font-mono font-semibold" style={{ color: prediction.isHazardous ? 'var(--hazard-red)' : 'var(--accent-lime)' }}>{Math.round(prediction.confidence * 100)}%</span>
                     </div>
+                    <p className="text-[11px] text-[#8fa3c8] font-mono m-0">
+                      Classification confidence reflects model output — not Earth-impact probability.
+                    </p>
                   </div>
-                  <AnimatedGauge 
-                    value={prediction.confidence} 
-                    size={120} 
-                    strokeWidth={10} 
+                  <AnimatedGauge
+                    value={prediction.confidence}
+                    size={120}
+                    strokeWidth={10}
                     color={prediction.isHazardous ? "var(--hazard-red)" : "var(--accent-lime)"}
                   />
                 </div>
 
                 {/* Anomaly Card */}
-                <div className="px-[26px] py-[22px] rounded-2xl bg-[rgba(120,170,255,0.05)] border border-[rgba(150,190,255,0.12)] flex items-center justify-between">
+                <div className="px-[26px] py-[22px] rounded-2xl bg-[rgba(120,170,255,0.05)] border border-[rgba(150,190,255,0.12)] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div className="flex items-center gap-3.5">
-                    <span 
-                      className="w-2.5 h-2.5 rounded-full"
-                      style={{ 
+                    <span
+                      className="w-2.5 h-2.5 rounded-full shrink-0"
+                      style={{
                         backgroundColor: prediction.isAnomaly ? 'var(--anomaly-amber)' : 'var(--primary)',
                         boxShadow: `0 0 10px ${prediction.isAnomaly ? 'var(--anomaly-amber)' : 'var(--primary)'}`
                       }}
@@ -308,30 +360,37 @@ export function Predict() {
                       {prediction.isAnomaly ? 'Anomaly Detected' : 'Nominal Profile'}
                     </span>
                     <span className="text-xs text-[#c7d3ee] hidden sm:inline">
-                      — independent outlier signal, separate from the hazard verdict
+                      — independent Isolation Forest outlier signal
                     </span>
                   </div>
-                  <div className="font-mono text-[13px] text-[#c7d3ee]">
+                  <div className="font-mono text-[13px] text-[#c7d3ee] flex items-center gap-2">
                     {prediction.anomalyScore != null ? (
-                      <span className="flex items-center gap-1.5">
-                        index <span className="text-white font-bold">{Math.max(0, Math.min(100, (0.5 - prediction.anomalyScore) * 100)).toFixed(1)}%</span>
-                      </span>
+                      <>
+                        <span>
+                          score: <span className="text-white font-bold">{prediction.anomalyScore.toFixed(4)}</span>
+                        </span>
+                        <span className="text-[11px] text-[#8fa3c8]">(lower score = stronger outlier)</span>
+                      </>
                     ) : 'N/A'}
                   </div>
                 </div>
 
                 {/* SHAP Card */}
                 <GlassCard className="p-7">
-                  <div className="flex items-baseline justify-between mb-1.5">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2 mb-1.5">
                     <h3 className="text-base font-bold m-0 text-[#eef3ff]">SHAP Feature Contributions</h3>
-                    <span className="font-mono text-[11px] text-[#c7d3ee]">← toward hazardous · toward safe →</span>
+                    <span className="font-mono text-[11px] text-[#c7d3ee]">← toward non-hazardous · toward hazardous →</span>
                   </div>
                   <p className="text-[13px] text-[#c7d3ee] m-0 mb-6">
-                    Values represent the log-odds impact of each feature. Positive scores drive the model toward a SAFE verdict, while negative scores drive it toward a HAZARDOUS verdict.
+                    Positive SHAP contributions push the prediction toward a POTENTIALLY HAZARDOUS verdict; negative contributions push it toward a NON-HAZARDOUS verdict.
                   </p>
-                  
+
                   {explanations && (
-                    <ShapBars features={explanations.sort((a, b) => Math.abs(b.value) - Math.abs(a.value))} />
+                    <ShapBars
+                      features={[...explanations].sort((a, b) => Math.abs(b.value) - Math.abs(a.value))}
+                      baseValue={baseValue}
+                      outputSpace={outputSpace}
+                    />
                   )}
                 </GlassCard>
               </>
@@ -340,7 +399,7 @@ export function Predict() {
           </div>
         </div>
       </main>
-      
+
       <Footer />
     </div>
   );

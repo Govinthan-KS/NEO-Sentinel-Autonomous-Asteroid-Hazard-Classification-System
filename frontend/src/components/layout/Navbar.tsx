@@ -67,7 +67,7 @@ export function Navbar() {
           Dashboard
         </Link>
         <a 
-          href="https://github.com/Govinthan-KS/NEO-Sentinel-Autonomous-Asteroid-Hazard-Classification-System" 
+          href="https://github.com/Govinthan-KS/Asteroid-Hazard-Classifier" 
           target="_blank" 
           rel="noreferrer"
           className="text-[13px] font-mono text-muted hover:text-primary transition-colors"
@@ -108,6 +108,9 @@ export function Navbar() {
 
       {/* Mobile Menu Toggle */}
       <button 
+        type="button"
+        aria-label="Toggle navigation menu"
+        aria-expanded={isMobileMenuOpen}
         className="md:hidden flex items-center justify-center p-2 text-[#c7d3ee] hover:text-white transition-colors z-50"
         onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
       >
@@ -185,7 +188,7 @@ export function Navbar() {
             )}
             
             <a 
-              href="https://github.com/Govinthan-KS/NEO-Sentinel-Autonomous-Asteroid-Hazard-Classification-System" 
+              href="https://github.com/Govinthan-KS/Asteroid-Hazard-Classifier" 
               target="_blank" 
               rel="noreferrer"
               className="mt-6 text-sm font-mono text-muted hover:text-primary transition-colors"

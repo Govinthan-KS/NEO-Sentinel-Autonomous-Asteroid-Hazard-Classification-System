@@ -1,7 +1,49 @@
 import { Link } from 'react-router-dom';
 import { Shield, Activity, Code, ExternalLink } from 'lucide-react';
+import { useServiceHealth } from '@/hooks/useServiceHealth';
+
+const FOOTER_STATUS_MAP = {
+  checking: {
+    label: 'CHECKING SYSTEMS',
+    pillClass: 'bg-[rgba(90,200,250,0.1)] border-[rgba(90,200,250,0.25)]',
+    dotClass: 'bg-primary-bright shadow-[0_0_8px_var(--primary)] animate-pulse',
+    textClass: 'text-primary-bright',
+  },
+  operational: {
+    label: 'SYSTEMS NOMINAL',
+    pillClass: 'bg-[rgba(163,230,53,0.1)] border-[rgba(163,230,53,0.2)]',
+    dotClass: 'bg-accent-lime shadow-[0_0_8px_var(--accent-lime)] animate-pulse',
+    textClass: 'text-accent-lime',
+  },
+  degraded: {
+    label: 'SERVICE DEGRADED',
+    pillClass: 'bg-[rgba(255,180,84,0.1)] border-[rgba(255,180,84,0.3)]',
+    dotClass: 'bg-anomaly-amber shadow-[0_0_8px_var(--anomaly-amber)]',
+    textClass: 'text-anomaly-amber',
+  },
+  waking: {
+    label: 'ENGINE WAKING',
+    pillClass: 'bg-[rgba(255,180,84,0.1)] border-[rgba(255,180,84,0.3)]',
+    dotClass: 'bg-anomaly-amber shadow-[0_0_8px_var(--anomaly-amber)] animate-pulse',
+    textClass: 'text-anomaly-amber',
+  },
+  offline: {
+    label: 'SYSTEMS OFFLINE',
+    pillClass: 'bg-[rgba(255,84,112,0.1)] border-[rgba(255,84,112,0.3)]',
+    dotClass: 'bg-hazard-red shadow-[0_0_8px_var(--hazard-red)]',
+    textClass: 'text-hazard-red',
+  },
+} as const;
 
 export function Footer() {
+  const { status, loadedModelVersion, loadedRunId } = useServiceHealth();
+  const statusBadge = FOOTER_STATUS_MAP[status];
+  const telemetryLabel = loadedModelVersion
+    ? `Live Telemetry · Model ${loadedModelVersion}`
+    : loadedRunId
+      ? `Live Telemetry · Run ${loadedRunId.substring(0, 8)}`
+      : 'Live Telemetry';
+
   return (
     <footer className="relative z-10 w-full mt-auto bg-gradient-to-t from-[#05070d] to-transparent pt-20 pb-8 border-t border-[rgba(150,190,255,0.05)]">
       <div className="max-w-[1320px] mx-auto px-6 md:px-10">
@@ -19,11 +61,11 @@ export function Footer() {
               <span className="font-bold text-lg tracking-widest text-text-primary">NEO<span className="text-muted-secondary font-light">-</span>SENTINEL</span>
             </div>
             <p className="text-sm text-[#5c6f94] leading-relaxed mb-6">
-              Autonomous Planetary Defense System. Leveraging MLflow and a multi-model ensemble (XGBoost, LightGBM, Random Forest) to classify Near-Earth Object telemetry data and identify potential hazards in real-time.
+              Autonomous Planetary Defense System. Leveraging MLflow and multi-model candidate benchmarking (XGBoost, LightGBM, Random Forest) to classify Near-Earth Object telemetry data and identify potential hazards in real-time.
             </p>
-            <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-[rgba(163,230,53,0.1)] border border-[rgba(163,230,53,0.2)] w-fit">
-              <div className="w-2 h-2 rounded-full bg-accent-lime shadow-[0_0_8px_var(--accent-lime)] animate-pulse"></div>
-              <span className="text-accent-lime text-[11px] font-mono font-bold tracking-wider">SYSTEMS NOMINAL</span>
+            <div className={`flex items-center gap-2 px-3 py-1.5 rounded-full border w-fit ${statusBadge.pillClass}`}>
+              <div className={`w-2 h-2 rounded-full ${statusBadge.dotClass}`}></div>
+              <span className={`text-[11px] font-mono font-bold tracking-wider ${statusBadge.textClass}`}>{statusBadge.label}</span>
             </div>
           </div>
 
@@ -99,7 +141,7 @@ export function Footer() {
             © {new Date().getFullYear()} NEO-Sentinel Planetary Defense. All Systems Go.
           </span>
           <div className="flex items-center gap-6">
-            <span className="font-mono text-[13px] text-[#5c6f94]">v2.4.1 (STABLE)</span>
+            <span className="font-mono text-[13px] text-[#5c6f94]">{telemetryLabel}</span>
             <div className="flex gap-4">
               <Link to="/privacy" className="text-[13px] text-[#a5badf] hover:text-[#eef3ff] transition-colors">Privacy Policy</Link>
               <Link to="/terms" className="text-[13px] text-[#a5badf] hover:text-[#eef3ff] transition-colors">Terms of Service</Link>

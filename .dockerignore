@@ -9,3 +9,10 @@ mlruns/
 outputs/
 reports/
 frontend/
+.env.*
+backups/
+research/
+data/
+models/
+.dvc/
+supabase_logs.csv

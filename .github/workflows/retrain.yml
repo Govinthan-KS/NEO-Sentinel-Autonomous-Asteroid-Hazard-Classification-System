@@ -1,216 +1,144 @@
-# ============================================================
-# retrain.yml — NEO-Sentinel Scheduled Retraining Pipeline
-# ============================================================
-# Triggers:
-#   - schedule (cron)    → Daily at 13:00 IST (07:30 UTC)
-#   - workflow_dispatch  → Manual via GitHub Actions UI or Discord !retrain
-#
-# Pipeline:
-#   1. Ingest     — fetch latest 30-day NASA NeoWs data
-#   2. Train      — run multi-model benchmarking loop
-#   3. Detect     — compare @champion run_id before vs after training
-#   4. Promote    — trainer.py handles promotion automatically
-#   5. Redeploy   — call deploy.yml only when a new champion is promoted
-#
-# Secrets required (GitHub Secrets):
-#   - NASA_API_KEY, DAGSHUB_TOKEN, MLFLOW_TRACKING_URI, HUGGINGFACE_TOKEN
-#
-# Repository variables required (GitHub Actions → Variables):
-#   - DAGSHUB_REPO_OWNER, DAGSHUB_REPO_NAME
-# ============================================================
-
-name: "NEO-Sentinel Scheduled Retraining Pipeline"
-
-# Opt into Node.js 24 for all actions (checkout, cache, setup-python).
-# Required before June 2nd 2026 when Node.js 20 is removed from runners.
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+name: NEO-Sentinel Scheduled Ingestion and Retraining
 
 on:
   schedule:
-    # 07:30 UTC = 13:00 IST
     - cron: "30 7 * * *"
-
   workflow_dispatch:
-    # Manual trigger: GitHub Actions UI  OR  Discord !retrain command
-    # The Discord bot sends a POST to /repos/{owner}/{repo}/actions/workflows/retrain.yml/dispatches
-    # with Authorization: token $GITHUB_TOKEN — ensure GITHUB_TOKEN has 'actions: write' scope.
 
-# ── Permissions ─────────────────────────────────────────────────────────────
-# 'actions: write'   → required for workflow_dispatch and calling deploy.yml
-# 'contents: write'  → required by deploy.yml (git push to HF remote) when
-#                      called via workflow_call — caller permissions cap the callee
 permissions:
-  actions: write
-  contents: write
-
+  contents: read
 
 jobs:
-  # ──────────────────────────────────────────────────────────────────────────
-  # Job 1 — Ingest, Train, Benchmark, Promote
-  # ──────────────────────────────────────────────────────────────────────────
-  retrain-and-benchmark:
-    name: "Ingest \u2192 Train \u2192 Benchmark \u2192 Promote"
+  verify:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+
+  retrain:
+    needs: verify
     runs-on: ubuntu-latest
-
-    # Expose the promotion result to Job 2
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    concurrency:
+      group: production-pipeline-mutation
+      cancel-in-progress: false
+      queue: max
     outputs:
-      champion_promoted: ${{ steps.detect-promotion.outputs.champion_promoted }}
-      champion_run_id:   ${{ steps.detect-promotion.outputs.champion_run_id }}
-
+      version: ${{ steps.promotion.outputs.version }}
+      run_id: ${{ steps.promotion.outputs.run_id }}
     env:
-      # ── Headless auth — set at job level so every step inherits them ──
       DAGSHUB_NON_INTERACTIVE: "1"
-      DAGSHUB_USER_TOKEN:      ${{ secrets.DAGSHUB_TOKEN }}
-      DAGSHUB_TOKEN:           ${{ secrets.DAGSHUB_TOKEN }}
-      DAGSHUB_REPO_OWNER:      ${{ vars.DAGSHUB_REPO_OWNER }}
-      DAGSHUB_REPO_NAME:       ${{ vars.DAGSHUB_REPO_NAME }}
-      MLFLOW_TRACKING_URI:     ${{ secrets.MLFLOW_TRACKING_URI }}
+      DAGSHUB_USER_TOKEN: ${{ secrets.DAGSHUB_TOKEN }}
+      DAGSHUB_TOKEN: ${{ secrets.DAGSHUB_TOKEN }}
+      DAGSHUB_REPO_OWNER: ${{ vars.DAGSHUB_REPO_OWNER }}
+      DAGSHUB_REPO_NAME: ${{ vars.DAGSHUB_REPO_NAME }}
+      MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
       MLFLOW_TRACKING_USERNAME: ${{ vars.DAGSHUB_REPO_OWNER }}
       MLFLOW_TRACKING_PASSWORD: ${{ secrets.DAGSHUB_TOKEN }}
-      NASA_API_KEY:            ${{ secrets.NASA_API_KEY }}
-      PYTHONPATH:              src
-
+      NASA_API_KEY: ${{ secrets.NASA_API_KEY }}
+      PYTHONPATH: src
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+      - name: Verify exact tested main commit
+        run: |
+          git fetch origin main
+          test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" || {
+            echo "::error::Main advanced during CI. Retry from current main."
+            exit 1
+          }
+
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Cache Poetry virtualenv
-        uses: actions/cache@v5
+      - uses: actions/cache@v5
         with:
           path: ~/.cache/pypoetry
-          key: ${{ runner.os }}-poetry-${{ hashFiles('poetry.lock') }}
-          restore-keys: ${{ runner.os }}-poetry-
+          key: ${{ runner.os }}-poetry-run-${{ hashFiles('poetry.lock') }}
 
-      - name: Install Poetry and project dependencies
+      - name: Install locked runtime dependencies
         run: |
-          pip install --quiet "poetry>=1.8.0,<3.0.0"
+          pip install --quiet "poetry>=2.0,<3.0"
           poetry install --no-interaction --no-ansi --only main
 
-      # ── Snapshot @champion BEFORE training ────────────────────────────────
-      - name: Record pre-training @champion run_id
-        id: pre-champion
+      - name: Ingest, validate and publish DVC dataset
         run: |
-          CHAMPION_BEFORE=$(poetry run python - <<'PYEOF'
-          import os, mlflow
-          mlflow.set_tracking_uri(os.environ["MLFLOW_TRACKING_URI"])
-          client = mlflow.tracking.MlflowClient()
-          try:
-              mv = client.get_model_version_by_alias(
-                  "asteroid-hazard-classifier", "champion"
-              )
-              print(mv.run_id)
-          except Exception:
-              print("none")
-          PYEOF
-          )
-          echo "run_id=${CHAMPION_BEFORE}" >> "$GITHUB_OUTPUT"
-          echo "[NEO-Sentinel] Pre-training @champion: ${CHAMPION_BEFORE}"
-
-      # ── Step 1: Ingest ────────────────────────────────────────────────────
-      - name: "Step 1 \u2014 Ingest latest NASA NeoWs data (30-day window)"
-        run: |
-          echo "[NEO-Sentinel] Starting NASA NeoWs ingestion..."
           poetry run python -m asteroid_classifier.data.ingestion
-          echo "[NEO-Sentinel] Ingestion complete."
-
-      # ── Step 1.5: Validate ───────────────────────────────────────────────
-      # Hard gate — if ANY Great Expectations rule fails the step exits non-zero,
-      # the job fails immediately, and training NEVER starts.
-      # The module auto-discovers the ingested CSV from Hydra config (no hardcoding).
-      - name: "Step 1.5 \u2014 Validate ingested data (Great Expectations)"
-        run: |
-          echo "[NEO-Sentinel] Running Great Expectations validation suite..."
           poetry run python -m asteroid_classifier.data.validation
-          echo "[NEO-Sentinel] Validation gate passed — proceeding to training."
-
-      # ── Step 1.75: Version dataset with DVC ──────────────────────────────
-      - name: "Step 1.75 \u2014 Version dataset with DVC"
-        run: |
-          echo "[NEO-Sentinel] Versioning dataset with DVC and pushing to DagsHub..."
           poetry run python -m asteroid_classifier.data.versioning
-          echo "[NEO-Sentinel] DVC versioning step complete."
 
-      - name: "Commit and push data.dvc lineage"
+      - name: Commit and mirror dataset lineage without rewriting either remote
+        id: lineage
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "actions@github.com"
-          git add data.dvc
-          git commit -m "data: rolling window update $(date -u '+%Y-%m-%d')" || echo "Nothing to commit"
-          
-          # Push to GitHub (primary)
-          git push origin HEAD:${GITHUB_REF_NAME:-main}
-          
-          # Add DagsHub remote silently to prevent token leakage in Action logs
-          git remote add dagshub https://${{ vars.DAGSHUB_REPO_OWNER }}:${{ secrets.DAGSHUB_TOKEN }}@dagshub.com/${{ vars.DAGSHUB_REPO_OWNER }}/${{ vars.DAGSHUB_REPO_NAME }}.git > /dev/null 2>&1
-          
-          # Push to DagsHub (mirror for lineage UI)
-          GIT_LFS_SKIP_PUSH=1 git push --force dagshub HEAD:${GITHUB_REF_NAME:-main}
-
-      # ── Step 2: Train + Benchmark + Promote (all in trainer.py) ──────────
-      - name: "Step 2 \u2014 Multi-model benchmarking"
-        run: |
-          echo "[NEO-Sentinel] Starting multi-model benchmarking pipeline..."
-          set -o pipefail
-          poetry run python -m asteroid_classifier.models.trainer 2>&1 \
-            | grep -Ev "View (run|experiment) at:"
-          echo "[NEO-Sentinel] Benchmarking complete."
-
-      # ── Snapshot @champion AFTER training and compare ─────────────────────
-      - name: Detect if @champion was promoted
-        id: detect-promotion
-        run: |
-          CHAMPION_AFTER=$(poetry run python - <<'PYEOF'
-          import os, mlflow
-          mlflow.set_tracking_uri(os.environ["MLFLOW_TRACKING_URI"])
-          client = mlflow.tracking.MlflowClient()
-          try:
-              mv = client.get_model_version_by_alias(
-                  "asteroid-hazard-classifier", "champion"
-              )
-              print(mv.run_id)
-          except Exception:
-              print("none")
-          PYEOF
-          )
-          echo "[NEO-Sentinel] Post-training @champion: ${CHAMPION_AFTER}"
-          echo "champion_run_id=${CHAMPION_AFTER}" >> "$GITHUB_OUTPUT"
-
-          if [ "${CHAMPION_AFTER}" != "${{ steps.pre-champion.outputs.run_id }}" ]; then
-            echo "champion_promoted=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::NEO-Sentinel \U0001f3c6 New @champion promoted (${CHAMPION_AFTER}). Triggering redeployment."
+          git fetch origin main
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA" || {
+            echo "::error::Main advanced during ingestion. Dataset blobs are retained in DagsHub. Retry from current main."
+            exit 1
+          }
+          # Keep automated data publications off protected main. Train on this
+          # run's validated working tree, with the DVC pointer retained on both hosts.
+          lineage_ref=refs/heads/data-lineage
+          parent="$GITHUB_SHA"
+          existing=$(git ls-remote --heads origin "$lineage_ref")
+          if [ -n "$existing" ]; then
+            git fetch origin "$lineage_ref"
+            parent=$(git rev-parse FETCH_HEAD)
+          fi
+          git add -- data.dvc
+          tree=$(git write-tree)
+          if [ "$tree" = "$(git rev-parse "$parent^{tree}")" ]; then
+            lineage="$parent"
           else
-            echo "champion_promoted=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::NEO-Sentinel \u2139\ufe0f  @champion unchanged (${CHAMPION_AFTER}). Skipping redeployment."
+            lineage=$(git -c user.name=NEO-Sentinel -c user.email=actions@github.com \
+              commit-tree "$tree" -p "$parent" -m "Publish DVC lineage from tested source $GITHUB_SHA")
+          fi
+          git push origin "$lineage:$lineage_ref"
+          echo "sha=$lineage" >> "$GITHUB_OUTPUT"
+          askpass=$(mktemp)
+          trap 'rm -f "$askpass"' EXIT
+          cat > "$askpass" <<'EOF'
+          #!/bin/sh
+          case "$1" in
+              Username*) printf '%s\n' "$DAGSHUB_REPO_OWNER" ;;
+              *) printf '%s\n' "$DAGSHUB_TOKEN" ;;
+          esac
+          EOF
+          chmod 700 "$askpass"
+          export GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
+          GIT_LFS_SKIP_PUSH=1 git push \
+              "https://dagshub.com/$DAGSHUB_REPO_OWNER/$DAGSHUB_REPO_NAME.git" "$lineage:$lineage_ref"
+
+      - name: Benchmark and detect champion promotion
+        if: vars.HF_ROLLOUT_ENABLED == 'true' && vars.LEGACY_AUTO_PROMOTION_ENABLED == 'true'
+        id: promotion
+        env:
+          LINEAGE_SHA: ${{ steps.lineage.outputs.sha }}
+        run: |
+          git fetch origin main
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA" && test -n "$LINEAGE_SHA" || {
+            echo "::error::Main advanced before training. Retry from current main."
+            exit 1
+          }
+          before=$(python3 .github/scripts/space_release.py champion)
+          poetry run python -m asteroid_classifier.models.trainer
+          after=$(python3 .github/scripts/space_release.py champion)
+          if [ "$before" != "$after" ]; then
+            read -r version run_id <<< "$after"
+            printf "version=%s\nrun_id=%s\n" "$version" "$run_id" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Pipeline summary
-        run: |
-          echo "=================================================="
-          echo "  NEO-Sentinel Retraining Pipeline — Summary"
-          echo "=================================================="
-          echo "  Date        : $(date -u '+%Y-%m-%d %H:%M UTC')"
-          echo "  Triggered by: ${{ github.event_name }}"
-          echo "  Champion    : ${{ steps.detect-promotion.outputs.champion_run_id }}"
-          echo "  Promoted    : ${{ steps.detect-promotion.outputs.champion_promoted }}"
-          echo "=================================================="
-
-
-  # ──────────────────────────────────────────────────────────────────────────
-  # Job 2 — Redeploy (only runs when a new champion was promoted)
-  # ──────────────────────────────────────────────────────────────────────────
   redeploy:
-    name: "Redeploy \u2192 HuggingFace Spaces"
-    needs: retrain-and-benchmark
-    if: needs.retrain-and-benchmark.outputs.champion_promoted == 'true'
-
-    # Reuse the entire deploy.yml workflow — inherits all secrets automatically
+    needs: retrain
+    if: needs.retrain.outputs.run_id != ''
     uses: ./.github/workflows/deploy.yml
-    secrets: inherit
+    with:
+      expected_model_version: ${{ needs.retrain.outputs.version }}
+      expected_model_run: ${{ needs.retrain.outputs.run_id }}
+    secrets:
+      HUGGINGFACE_TOKEN: ${{ secrets.HUGGINGFACE_TOKEN }}
+      DAGSHUB_TOKEN: ${{ secrets.DAGSHUB_TOKEN }}
+      MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}

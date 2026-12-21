@@ -1,5 +1,4 @@
 from typing import Dict, Any
-import numpy as np
 from sklearn.metrics import recall_score, f1_score, roc_auc_score, precision_score
 from asteroid_classifier.core.exceptions import ModelPromotionError
 

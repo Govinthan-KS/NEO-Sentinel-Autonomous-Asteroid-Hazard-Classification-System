@@ -1,0 +1,41 @@
+name: Production Health & Dependency Monitor
+
+on:
+  schedule:
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+    inputs:
+      probe_app:
+        description: Check live endpoints when the Hub reports RUNNING
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  monitor:
+    if: github.ref == 'refs/heads/main' && vars.HF_ROLLOUT_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check Hub runtime state
+        env:
+          HF_SPACE_ID: ${{ vars.HF_SPACE_ID }}
+          HF_SPACE_HOST: ${{ vars.HF_SPACE_HOST }}
+          PROBE_APP: ${{ inputs.probe_app }}
+        run: python3 .github/scripts/space_release.py monitor | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Send optional health failure notification
+        if: failure()
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          if [ -n "$DISCORD_WEBHOOK_URL" ]; then
+            curl --silent --fail --max-time 10 -o /dev/null \
+              -H 'Content-Type: application/json' \
+              -d '{"content":"NEO-Sentinel production health check failed. See GitHub Actions for details."}' \
+              "$DISCORD_WEBHOOK_URL"
+          fi

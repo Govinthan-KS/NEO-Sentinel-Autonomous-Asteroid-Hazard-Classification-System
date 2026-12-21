@@ -1,87 +1,80 @@
-# ============================================================
-# deploy.yml — HuggingFace Spaces Deployment Workflow
-# ============================================================
-# Triggers:
-#   - push to main         → automatic deployment on every merge to production
-#   - workflow_dispatch    → manual redeploy from GitHub Actions UI
-#   - workflow_call        → called by retrain.yml on successful champion promotion (Phase 9)
-#
-# Secrets required (GitHub Secrets):
-#   - HUGGINGFACE_TOKEN    → HuggingFace API token with write access to the target Space
-#
-# Repository variables required (GitHub Actions → Variables):
-#   - HF_USERNAME         → your HuggingFace username (e.g. KSG20)
-#   - HF_SPACE_ID         → HuggingFace Space in "owner/space-name" format
-#
-# Runtime secrets (set in HF Spaces UI → Settings → Repository Secrets — NOT here):
-#   - NASA_API_KEY, DAGSHUB_TOKEN, MLFLOW_TRACKING_URI,
-#     DAGSHUB_REPO_OWNER, DAGSHUB_REPO_NAME
-# ============================================================
-
-name: Deploy to HuggingFace Spaces
-
-# Opt into Node.js 24 for all actions (checkout, cache, setup-python).
-# Required before June 2nd 2026 when Node.js 20 is removed from runners.
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+name: Deploy to Hugging Face Spaces
 
 on:
   push:
-    branches:
-      - main
-
+    branches: [main]
   workflow_dispatch:
-    # Manual trigger from GitHub Actions UI for ad-hoc redeployments
-
   workflow_call:
-    # Called by retrain.yml when a new @champion is promoted — triggers redeploy to HuggingFace Spaces
+    inputs:
+      expected_model_version:
+        type: string
+        required: true
+      expected_model_run:
+        type: string
+        required: true
+    secrets:
+      HUGGINGFACE_TOKEN:
+        required: true
+      DAGSHUB_TOKEN:
+        required: true
+      MLFLOW_TRACKING_URI:
+        required: true
 
-# contents: write   → required for git push to HuggingFace remote
-# actions: read     → allows workflow_call from retrain.yml
 permissions:
-  contents: write
-  actions: read
+  contents: read
 
 jobs:
-  deploy-to-hf-spaces:
-    name: Push repository to HuggingFace Spaces
+  verify:
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && vars.HF_ROLLOUT_ENABLED == 'true'
+    needs: verify
     runs-on: ubuntu-latest
-
+    timeout-minutes: 20
+    environment: production
+    concurrency:
+      group: production-pipeline-mutation
+      cancel-in-progress: false
+      queue: max
+    env:
+      HF_SPACE_ID: ${{ vars.HF_SPACE_ID }}
+      HF_SPACE_HOST: ${{ vars.HF_SPACE_HOST }}
     steps:
-      - name: Checkout repository with LFS support
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
-          fetch-depth: 0   # full history required for a clean force-push
-          lfs: true        # fetch any Git LFS objects (DVC metadata, binary assets)
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          lfs: true
+          persist-credentials: false
 
-
-      - name: Configure global URL rewrite for HuggingFace auth
+      - name: Verify tested source and current main ancestry
         run: |
-          # Rewrites every https://huggingface.co/ request to include the token
-          # before git even sends the request — no interactive prompt possible.
-          git config --global \
-            url."https://user:${{ secrets.HUGGINGFACE_TOKEN }}@huggingface.co/".insteadOf \
-            "https://huggingface.co/"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git fetch origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD
+          if ! git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- . ':(exclude)data.dvc'; then
+            echo "::error::Main code advanced since this workflow was queued."
+            exit 1
+          fi
 
-      - name: Add HuggingFace Spaces as git remote
-        run: |
-          git remote add space https://huggingface.co/spaces/${{ vars.HF_SPACE_ID }}
+      - name: Resolve immutable model and release identity
+        env:
+          DAGSHUB_REPO_OWNER: ${{ vars.DAGSHUB_REPO_OWNER }}
+          DAGSHUB_TOKEN: ${{ secrets.DAGSHUB_TOKEN }}
+          MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+          EXPECTED_VERSION: ${{ inputs.expected_model_version }}
+          EXPECTED_RUN: ${{ inputs.expected_model_run }}
+        run: python3 .github/scripts/space_release.py prepare
 
-      - name: Force-push repository to HuggingFace Spaces
-        run: |
-          git push --force space HEAD:main
-          echo "::notice::Force-push to HF Space '${{ vars.HF_SPACE_ID }}' completed."
+      - name: Publish a fast-forward Space release
+        env:
+          HF_TOKEN: ${{ secrets.HUGGINGFACE_TOKEN }}
+        run: bash .github/scripts/publish_space.sh
 
-      - name: Log deployment outcome
-        run: |
-          echo "=================================================="
-          echo "  Deployment Summary"
-          echo "=================================================="
-          echo "  Space        : ${{ vars.HF_SPACE_ID }}"
-          echo "  Branch       : main"
-          echo "  Commit SHA   : ${{ github.sha }}"
-          echo "  Triggered by : ${{ github.event_name }}"
-          echo "  Space URL    : https://huggingface.co/spaces/${{ vars.HF_SPACE_ID }}"
-          echo "=================================================="
-          echo "HuggingFace Spaces will now rebuild the Docker image automatically."
-          echo "Monitor build progress at the URL above."
+      - name: Verify running source, model, SHAP and dependencies
+        run: python3 .github/scripts/space_release.py verify
+
+      - name: Record failure and recovery location
+        if: failure()
+        run: echo "Deployment failed. Follow docs/phase1/OWNER_CONFIG_CHECKLIST.md for recovery." >> "$GITHUB_STEP_SUMMARY"

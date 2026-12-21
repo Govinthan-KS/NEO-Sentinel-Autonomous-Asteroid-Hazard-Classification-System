@@ -176,7 +176,7 @@ def ingest_nasa_neo_data(start_date: str = None, end_date: str = None) -> Option
 
         # Rate-limit guard — 1 s delay between requests (skip after last chunk)
         if i < total_chunks:
-            logger.debug(f"[NEO-Sentinel] Sleeping 1 s before next chunk...")
+            logger.debug("[NEO-Sentinel] Sleeping 1 s before next chunk...")
             time.sleep(1)
 
     if not merged_neos:

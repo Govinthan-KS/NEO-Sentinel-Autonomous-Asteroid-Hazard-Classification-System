@@ -25,7 +25,6 @@ import subprocess
 import sys
 import yaml
 from pathlib import Path
-from typing import Optional
 
 from asteroid_classifier.core.logging import get_logger
 

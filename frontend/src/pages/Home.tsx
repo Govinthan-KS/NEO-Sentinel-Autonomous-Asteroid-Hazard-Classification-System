@@ -6,9 +6,40 @@ import { AnimatedBackground } from '@/components/layout/AnimatedBackground';
 import { RadarSweep } from '@/components/ui/RadarSweep';
 
 import { GlassCard } from '@/components/ui/GlassCard';
+import { useServiceHealth } from '@/hooks/useServiceHealth';
 import { SiNasa, SiMlflow, SiDvc, SiFastapi, SiReact } from 'react-icons/si';
 
+const HEALTH_BADGE_MAP = {
+  checking: {
+    label: 'CHECKING SYSTEM STATUS',
+    pillClass: 'bg-[rgba(90,200,250,0.08)] border-[rgba(90,200,250,0.28)] text-primary-bright',
+    dotClass: 'bg-primary-bright animate-pulse',
+  },
+  operational: {
+    label: 'SYSTEM OPERATIONAL',
+    pillClass: 'bg-[rgba(163,230,53,0.08)] border-[rgba(163,230,53,0.28)] text-accent-bright',
+    dotClass: 'bg-accent-bright shadow-[0_0_8px_var(--accent-lime)]',
+  },
+  degraded: {
+    label: 'SERVICE DEGRADED',
+    pillClass: 'bg-[rgba(255,180,84,0.1)] border-[rgba(255,180,84,0.35)] text-anomaly-amber',
+    dotClass: 'bg-anomaly-amber shadow-[0_0_8px_var(--anomaly-amber)]',
+  },
+  waking: {
+    label: 'ENGINE WAKING (COLD START)',
+    pillClass: 'bg-[rgba(255,180,84,0.1)] border-[rgba(255,180,84,0.35)] text-anomaly-amber',
+    dotClass: 'bg-anomaly-amber shadow-[0_0_8px_var(--anomaly-amber)] animate-pulse',
+  },
+  offline: {
+    label: 'SYSTEM OFFLINE',
+    pillClass: 'bg-[rgba(255,84,112,0.1)] border-[rgba(255,84,112,0.35)] text-hazard-red',
+    dotClass: 'bg-hazard-red shadow-[0_0_8px_var(--hazard-red)]',
+  },
+} as const;
+
 export function Home() {
+  const { status } = useServiceHealth();
+  const badge = HEALTH_BADGE_MAP[status];
 
   return (
     <div className="relative min-h-screen flex flex-col">
@@ -19,15 +50,15 @@ export function Home() {
         {/* Hero Section */}
         <section className="max-w-[1240px] mx-auto px-6 md:px-10 pt-10 md:pt-[50px] pb-12 md:pb-[80px] grid grid-cols-1 md:grid-cols-[1.15fr_0.85fr] gap-10 md:gap-[60px] items-center">
           <div>
-            <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-[rgba(163,230,53,0.08)] border border-[rgba(163,230,53,0.28)] font-mono text-[11px] tracking-[0.1em] text-accent-bright mb-6">
-              <span className="w-1.5 h-1.5 rounded-full bg-accent-bright shadow-[0_0_8px_var(--accent-lime)]"></span>
-              SYSTEM OPERATIONAL
+            <div className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full border font-mono text-[11px] tracking-[0.1em] mb-6 ${badge.pillClass}`}>
+              <span className={`w-1.5 h-1.5 rounded-full ${badge.dotClass}`}></span>
+              {badge.label}
             </div>
             <h1 className="text-4xl md:text-[52px] leading-[1.15] md:leading-[1.08] font-bold tracking-tight mb-5">
               Real-time hazard classification for near-Earth objects.
             </h1>
             <p className="text-[17px] leading-[1.65] text-text-secondary max-w-[520px] mb-9">
-              NEO-Sentinel combines a multi-model ensemble with explainable AI and anomaly detection to flag Potentially Hazardous Asteroids — with the reasoning behind every call, not just a verdict.
+              NEO-Sentinel combines multi-model candidate benchmarking with explainable AI and anomaly detection to flag Potentially Hazardous Asteroids — with the reasoning behind every call, not just a verdict.
             </p>
             <div className="flex flex-col sm:flex-row gap-4 mb-11">
               <Link to="/predict" className="min-h-[44px] justify-center group relative inline-flex items-center gap-2.5 px-7 py-3.5 rounded-full bg-gradient-to-r from-primary to-accent-lime p-[1px] shadow-[0_0_20px_rgba(163,230,53,0.15)] hover:shadow-[0_0_30px_rgba(163,230,53,0.3)] transition-all overflow-hidden">
@@ -84,7 +115,7 @@ export function Home() {
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6 md:gap-[22px]">
             <GlassCard className="p-7">
               <svg width="30" height="30" viewBox="0 0 30 30" className="mb-4"><rect x="3" y="16" width="5" height="11" fill="var(--primary)" opacity="0.85"/><rect x="12" y="9" width="5" height="18" fill="var(--primary)"/><rect x="21" y="3" width="5" height="24" fill="var(--primary-bright)"/></svg>
-              <h3 className="text-[17px] font-bold mb-2.5">Multi-Model Ensemble</h3>
+              <h3 className="text-[17px] font-bold mb-2.5">Multi-Model Candidate Benchmarking</h3>
               <p className="text-[14px] leading-[1.6] text-text-secondary m-0">XGBoost, LightGBM and Random Forest candidates are trained continuously; the strongest performer is promoted to champion.</p>
             </GlassCard>
             <GlassCard className="p-7">
@@ -113,14 +144,14 @@ export function Home() {
 
         {/* Research Paper Citation */}
         <section className="max-w-[1240px] mx-auto px-6 md:px-10 pb-16 md:pb-[110px]">
-          <h2 className="text-[26px] font-bold m-0 mb-2">Built on peer-reviewed research</h2>
+          <h2 className="text-[26px] font-bold m-0 mb-2">Built on academic research</h2>
           <p className="text-sm text-muted m-0 mb-8">This system extends a published academic study into a production MLOps pipeline.</p>
           <div className="grid grid-cols-1 md:grid-cols-[1.1fr_0.9fr] gap-6">
             <div className="p-8 rounded-[20px] bg-gradient-to-br from-[rgba(90,200,250,0.09)] to-[rgba(163,230,53,0.05)] border border-[rgba(150,190,255,0.2)] backdrop-blur-md shadow-[0_0_40px_rgba(90,200,250,0.06)]">
               <div className="font-mono text-[11px] tracking-[0.12em] text-primary-bright uppercase mb-3.5">Source paper</div>
               <p className="text-[19px] leading-[1.5] font-semibold m-0 mb-4 text-text-primary">"A Multi-Model Approach Using XAI and Anomaly Detection to Predict Asteroid Hazards"</p>
               <div className="font-mono text-[13px] text-text-secondary leading-[1.8]">
-                Mondal et al. · arXiv preprint · March 2025
+                Mondal et al. · SN Computer Science (2026) / arXiv:2503.15901
               </div>
               <p className="text-sm leading-[1.65] text-muted-secondary mt-5">Introduced a multi-model classification approach paired with SHAP-based explainability and unsupervised anomaly detection for identifying potentially hazardous asteroids.</p>
             </div>

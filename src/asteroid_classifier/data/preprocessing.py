@@ -1,7 +1,5 @@
-import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.preprocessing import StandardScaler, OneHotEncoder
-from typing import List
 
 NUMERIC_FEATURES = [
     'absolute_magnitude_h',

@@ -1,4 +1,5 @@
-import { useEffect, useState, useMemo, useCallback } from 'react';
+import { useEffect, useState, useMemo, useCallback, useRef } from 'react';
+import { Link } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { Navbar } from '@/components/layout/Navbar';
 import { Footer } from '@/components/layout/Footer';
@@ -9,8 +10,8 @@ import { ExportMenu } from '@/components/ui/ExportMenu';
 import { Select } from '@/components/ui/Select';
 import { Switch } from '@/components/ui/Switch';
 import { NumberInput } from '@/components/ui/NumberInput';
-import { showSuccessToast, showWarningToast, handleApiError, showInfoToast } from '@/utils/toast';
-import { RefreshCw, Copy } from 'lucide-react';
+import { showSuccessToast, showWarningToast, showInfoToast } from '@/utils/toast';
+import { RefreshCw, Copy, AlertTriangle, Lock } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import {
   LineChart,
@@ -25,15 +26,45 @@ import {
 
 export function Dashboard() {
   const { session } = useAuth();
+  return <DashboardView key={session?.user.id ?? 'guest'} />;
+}
+
+async function loadDashboardSection(path: string, signal: AbortSignal, token?: string) {
+  const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:7860';
+  const response = await fetch(baseUrl + '/dashboard/' + path, {
+    signal,
+    ...(token ? { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' } : {}),
+  });
+  if (!response.ok) return { status: response.status, data: null, stale: false };
+  const data = await response.json();
+  const expectsArray = path !== 'champion' && path !== 'summary';
+  if (expectsArray ? !Array.isArray(data) : !data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('Unexpected dashboard response');
+  }
+  return { status: response.status, data, stale: response.headers.get('X-Telemetry-Stale') === 'true' };
+}
+
+function DashboardView() {
+  const { session } = useAuth();
+  const accessToken = session?.access_token;
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const activeRequest = useRef<AbortController | null>(null);
 
   const [champion, setChampion] = useState<any>(null);
   const [summary, setSummary] = useState<any>(null);
   const [leaderboard, setLeaderboard] = useState<any[]>([]);
   const [recent, setRecent] = useState<any[]>([]);
   const [trends, setTrends] = useState<any[]>([]);
+
+  // Per-subsystem availability states
+  const [degradedSections, setDegradedSections] = useState<string[]>([]);
+  const [summaryUnavailable, setSummaryUnavailable] = useState(false);
+  const [trendsUnavailable, setTrendsUnavailable] = useState(false);
+  const [leaderboardUnavailable, setLeaderboardUnavailable] = useState(false);
+  const [recentUnavailable, setRecentUnavailable] = useState(false);
+  const [recentAuthRequired, setRecentAuthRequired] = useState(false);
 
   // Leaderboard Filters & Pagination
   const [lbSearch, setLbSearch] = useState('');
@@ -50,54 +81,68 @@ export function Dashboard() {
   const [recRows, setRecRows] = useState(10);
 
   const fetchData = useCallback(async (isRefresh = false) => {
-    if (isRefresh && refreshing) {
-      showWarningToast('Action in progress', 'Please wait for the current refresh to finish.');
-      return;
+    activeRequest.current?.abort();
+    const controller = new AbortController();
+    activeRequest.current = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]);
+    setRefreshing(isRefresh);
+    setError(null);
+
+    const [championResult, leaderboardResult, summaryResult, recentResult, trendsResult] = await Promise.allSettled([
+      loadDashboardSection('champion', signal),
+      loadDashboardSection('leaderboard', signal),
+      loadDashboardSection('summary', signal),
+      accessToken ? loadDashboardSection('recent?limit=50', signal, accessToken) : null,
+      loadDashboardSection('trends', signal),
+    ]);
+    if (controller.signal.aborted) return;
+    const value = (result: typeof championResult) => result.status === 'fulfilled' ? result.value : null;
+    const champ = value(championResult);
+    const lead = value(leaderboardResult);
+    const sum = value(summaryResult);
+    const rec = recentResult.status === 'fulfilled' ? recentResult.value : null;
+    const trend = value(trendsResult);
+    const authRequired = !accessToken || rec?.status === 401 || rec?.status === 403;
+
+    setChampion(champ?.data ?? null);
+    setLeaderboard(lead?.data ?? []);
+    setLeaderboardUnavailable(!lead?.data);
+    setSummary(sum?.data ?? null);
+    setSummaryUnavailable(!sum?.data);
+    setRecent(rec?.data ?? []);
+    setRecentAuthRequired(authRequired);
+    setRecentUnavailable(!authRequired && !rec?.data);
+    setTrends(trend?.data ?? []);
+    setTrendsUnavailable(!trend?.data);
+
+    const degraded = [
+      (!champ?.data || champ.stale) && 'Champion',
+      (!lead?.data || lead.stale) && 'Leaderboard',
+      !sum?.data && 'Summary',
+      !authRequired && !rec?.data && 'Recent History',
+      !trend?.data && 'Trends',
+    ].filter((section): section is string => typeof section === 'string');
+    setDegradedSections(degraded);
+    if ([championResult, leaderboardResult, summaryResult, trendsResult].every(result => result.status === 'rejected')
+        && !rec?.data) {
+      setError('Unable to reach backend telemetry endpoints. Refresh after the service has had time to start.');
     }
-    if (isRefresh) setRefreshing(true);
-    try {
-      const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:7860';
-      const headers: HeadersInit = {};
-      if (session?.access_token) {
-        headers['Authorization'] = `Bearer ${session.access_token}`;
+    if (isRefresh) {
+      if (degraded.length === 0) {
+        showSuccessToast('Dashboard Synced', 'Live telemetry and model metrics updated.');
+      } else {
+        showWarningToast('Partial Sync', 'Unavailable or stale sections: ' + degraded.join(', '));
       }
-
-      const [champRes, leadRes, sumRes, recRes, trendRes] = await Promise.all([
-        fetch(`${baseUrl}/dashboard/champion`, { headers }),
-        fetch(`${baseUrl}/dashboard/leaderboard`, { headers }),
-        fetch(`${baseUrl}/dashboard/summary`, { headers }),
-        fetch(`${baseUrl}/dashboard/recent?limit=50`, { headers }),
-        fetch(`${baseUrl}/dashboard/trends`, { headers })
-      ]);
-
-      if (!champRes.ok) throw new Error('Failed to load dashboard data');
-
-      const [champData, leadData, sumData, recData, trendData] = await Promise.all([
-        champRes.json(),
-        leadRes.json(),
-        sumRes.json(),
-        recRes.json(),
-        trendRes.json()
-      ]);
-
-      setChampion(champData);
-      setLeaderboard(leadData);
-      setSummary(sumData);
-      setRecent(recData);
-      setTrends(trendData);
-      if (isRefresh) showSuccessToast('Dashboard Synced', 'Live telemetry and model metrics updated.');
-    } catch (err: any) {
-      setError(err.message || 'Error loading dashboard data');
-      handleApiError(err);
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
     }
-  }, [refreshing, session?.access_token]);
+    setLoading(false);
+    setRefreshing(false);
+    activeRequest.current = null;
+  }, [accessToken]);
 
   useEffect(() => {
-    fetchData();
-  }, []);
+    void fetchData();
+    return () => activeRequest.current?.abort();
+  }, [fetchData]);
 
   const copyToClipboard = (text: string, type: string) => {
     navigator.clipboard.writeText(text);
@@ -107,8 +152,7 @@ export function Dashboard() {
   // Leaderboard Logic
   const filteredLeaderboard = useMemo(() => {
     const q = lbSearch.toLowerCase();
-    
-    // Inject champion into the leaderboard array if it's missing (backend might limit rows)
+
     let fullList = [...leaderboard];
     if (champion && !fullList.find(r => r.run_id === champion.run_id)) {
       fullList.push({
@@ -119,7 +163,6 @@ export function Dashboard() {
       });
     }
 
-    // Explicitly mark the champion in case the array data lacks the flag
     const lbWithChamp = fullList.map(item => ({
       ...item,
       is_champion: item.is_champion || (champion && item.run_id === champion.run_id)
@@ -131,7 +174,6 @@ export function Dashboard() {
       const matchPromoted = !lbPromotedOnly || item.is_champion;
       return matchText && matchRoc && matchPromoted;
     });
-    // Sort champion first
     return filtered.sort((a, b) => (b.is_champion ? 1 : 0) - (a.is_champion ? 1 : 0));
   }, [leaderboard, champion, lbSearch, lbMinRoc, lbPromotedOnly]);
 
@@ -163,7 +205,7 @@ export function Dashboard() {
       if (recAnomaly === 'NO') matchAnomaly = item.is_anomaly === false;
 
       const matchConf = recMinConf === '' || (item.confidence != null && (item.confidence * 100) >= Number(recMinConf));
-      
+
       return matchVerdict && matchAnomaly && matchConf;
     });
   }, [recent, recVerdict, recAnomaly, recMinConf]);
@@ -197,7 +239,7 @@ export function Dashboard() {
             <div className="font-mono text-[11px] tracking-[0.14em] text-[#c7d3ee] uppercase mb-1.5">Operations</div>
             <h1 className="text-[28px] font-bold m-0 text-[#eef3ff]">Live Dashboard</h1>
           </div>
-          <button 
+          <button
             onClick={() => fetchData(true)}
             className={`p-2.5 rounded-xl bg-gradient-to-br from-[rgba(90,200,250,0.1)] to-[rgba(163,230,53,0.05)] border border-[rgba(150,190,255,0.2)] text-[#c7d3ee] hover:text-white hover:border-[rgba(150,190,255,0.4)] transition-all ${refreshing ? 'opacity-50 cursor-wait pointer-events-auto' : ''}`}
             title="Refresh Telemetry"
@@ -213,20 +255,43 @@ export function Dashboard() {
           </GlassCard>
         )}
 
+        {!loading && !error && degradedSections.length > 0 && (
+          <GlassCard className="p-4 sm:p-5 border-[rgba(255,180,84,0.4)] bg-[rgba(255,180,84,0.08)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <AlertTriangle size={18} className="text-anomaly-amber shrink-0 mt-0.5" />
+              <div>
+                <h3 className="font-bold text-anomaly-amber text-sm m-0 mb-0.5">
+                  Telemetry Degraded / Unavailable
+                </h3>
+                <p className="text-xs text-[#eef3ff]/90 m-0">
+                  Unavailable or stale sections: {degradedSections.join(', ')}.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => fetchData(true)}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-[rgba(255,180,84,0.16)] border border-[rgba(255,180,84,0.4)] text-xs font-mono font-semibold text-anomaly-amber hover:bg-[rgba(255,180,84,0.26)] transition-colors shrink-0"
+            >
+              <RefreshCw size={13} /> Retry Sync
+            </button>
+          </GlassCard>
+        )}
+
         {loading && !error && (
           <div className="flex flex-col items-center justify-center h-[50vh] gap-6">
             <div className="relative flex items-center justify-center w-24 h-24">
-              <motion.div 
+              <motion.div
                 className="absolute inset-0 rounded-full border border-[rgba(90,200,250,0.2)] shadow-[0_0_30px_rgba(90,200,250,0.1)_inset]"
                 animate={{ scale: [0.8, 1.2, 0.8], opacity: [0.5, 1, 0.5] }}
                 transition={{ duration: 2, repeat: Infinity, ease: "easeInOut" }}
               />
-              <motion.div 
+              <motion.div
                 className="absolute inset-2 rounded-full border-2 border-t-primary border-r-transparent border-b-accent-lime border-l-transparent opacity-80"
                 animate={{ rotate: 360 }}
                 transition={{ duration: 1.5, repeat: Infinity, ease: "linear" }}
               />
-              <motion.div 
+              <motion.div
                 className="absolute inset-4 rounded-full border-2 border-t-transparent border-r-accent-lime border-b-transparent border-l-primary opacity-60"
                 animate={{ rotate: -360 }}
                 transition={{ duration: 2, repeat: Infinity, ease: "linear" }}
@@ -240,7 +305,7 @@ export function Dashboard() {
         {!loading && !error && (
           <>
             {/* Telemetry Stat Cards */}
-            <motion.div 
+            <motion.div
               className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4"
               initial={{ opacity: 0, y: 20 }}
               animate={{ opacity: 1, y: 0 }}
@@ -249,27 +314,35 @@ export function Dashboard() {
               <GlassCard className="p-5.5 px-6 py-5 border-[rgba(150,190,255,0.16)]">
                 <div className="text-[11px] text-[#c7d3ee] tracking-[0.06em] uppercase mb-2">Predictions Served</div>
                 <div className="font-mono text-[26px] font-semibold text-text-primary">
-                  {summary?.total_predictions?.toLocaleString() ?? 0}
+                  {!summaryUnavailable && summary?.total_predictions != null
+                    ? summary.total_predictions.toLocaleString()
+                    : '—'}
                 </div>
               </GlassCard>
               <GlassCard className="p-5.5 px-6 py-5 border-[rgba(150,190,255,0.16)]">
                 <div className="text-[11px] text-[#c7d3ee] tracking-[0.06em] uppercase mb-2">Hazard Rate</div>
                 <div className="font-mono text-[26px] font-semibold text-hazard-red">
-                  {summary?.hazard_rate != null ? (summary.hazard_rate * 100).toFixed(1) : 0}%
+                  {!summaryUnavailable && summary?.hazard_rate != null
+                    ? `${(summary.hazard_rate * 100).toFixed(1)}%`
+                    : '—'}
                 </div>
                 <div className="text-[12px] text-[#8fa3c8] mt-1.5">Across recent data</div>
               </GlassCard>
               <GlassCard className="p-5.5 px-6 py-5 border-[rgba(150,190,255,0.16)]">
                 <div className="text-[11px] text-[#c7d3ee] tracking-[0.06em] uppercase mb-2">Anomaly Rate</div>
                 <div className="font-mono text-[26px] font-semibold text-anomaly-amber">
-                  {summary?.anomaly_rate != null ? (summary.anomaly_rate * 100).toFixed(1) : 0}%
+                  {!summaryUnavailable && summary?.anomaly_rate != null
+                    ? `${(summary.anomaly_rate * 100).toFixed(1)}%`
+                    : '—'}
                 </div>
                 <div className="text-[12px] text-[#8fa3c8] mt-1.5">Across recent data</div>
               </GlassCard>
               <GlassCard className="p-5.5 px-6 py-5 border-[rgba(150,190,255,0.16)]">
                 <div className="text-[11px] text-[#c7d3ee] tracking-[0.06em] uppercase mb-2">Active Pipeline</div>
                 <div className="font-mono text-[14px] font-semibold text-primary-bright truncate mt-1">
-                  {summary?.current_model_run_id ? summary.current_model_run_id.substring(0, 8) : 'N/A'}
+                  {!summaryUnavailable && summary?.current_model_run_id
+                    ? summary.current_model_run_id.substring(0, 8)
+                    : '—'}
                 </div>
                 <div className="text-[12px] text-[#8fa3c8] mt-1.5">Current run hash</div>
               </GlassCard>
@@ -277,7 +350,7 @@ export function Dashboard() {
 
             {/* Champion Status Card */}
             {champion && (
-              <motion.div 
+              <motion.div
                 className="p-7 rounded-[20px] bg-gradient-to-br from-[rgba(90,200,250,0.1)] to-[rgba(163,230,53,0.05)] border border-[rgba(150,190,255,0.2)] shadow-[0_0_40px_rgba(90,200,250,0.06)]"
                 initial={{ opacity: 0, y: 20 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -292,13 +365,15 @@ export function Dashboard() {
                       <div className="text-[11px] tracking-[0.1em] text-accent-lime uppercase mb-1">Champion Model</div>
                       <div className="font-mono text-lg font-semibold text-text-primary flex items-center gap-2">
                         {champion.run_name || champion.model_name || 'Unknown'}
-                        <button 
-                          onClick={() => copyToClipboard(champion.run_id, 'Champion Run ID')}
-                          className="p-1 rounded bg-[rgba(150,190,255,0.08)] hover:bg-[rgba(150,190,255,0.2)] border border-transparent hover:border-[rgba(150,190,255,0.3)] text-[#5c6f94] hover:text-[#eef3ff] transition-all"
-                          title="Copy Run ID"
-                        >
-                          <Copy size={14} />
-                        </button>
+                        {champion.run_id && (
+                          <button
+                            onClick={() => copyToClipboard(champion.run_id, 'Champion Run ID')}
+                            className="p-1 rounded bg-[rgba(150,190,255,0.08)] hover:bg-[rgba(150,190,255,0.2)] border border-transparent hover:border-[rgba(150,190,255,0.3)] text-[#5c6f94] hover:text-[#eef3ff] transition-all"
+                            title="Copy Run ID"
+                          >
+                            <Copy size={14} />
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -306,19 +381,19 @@ export function Dashboard() {
                     <div>
                       <div className="text-[11px] text-[#c7d3ee] mb-1">Recall</div>
                       <div className="font-mono text-[17px] font-semibold text-primary-bright">
-                        {champion.recall != null ? champion.recall.toFixed(4) : 'N/A'}
+                        {champion.recall != null ? champion.recall.toFixed(4) : '—'}
                       </div>
                     </div>
                     <div>
                       <div className="text-[11px] text-[#c7d3ee] mb-1">F1</div>
                       <div className="font-mono text-[17px] font-semibold text-primary-bright">
-                        {champion.f1 != null ? champion.f1.toFixed(4) : 'N/A'}
+                        {champion.f1 != null ? champion.f1.toFixed(4) : '—'}
                       </div>
                     </div>
                     <div>
                       <div className="text-[11px] text-[#c7d3ee] mb-1">ROC-AUC</div>
                       <div className="font-mono text-[17px] font-semibold text-primary-bright">
-                        {champion.roc_auc != null ? champion.roc_auc.toFixed(4) : 'N/A'}
+                        {champion.roc_auc != null ? champion.roc_auc.toFixed(4) : '—'}
                       </div>
                     </div>
                   </div>
@@ -344,7 +419,11 @@ export function Dashboard() {
             >
               <GlassCard className="p-7">
                 <h3 className="text-base font-bold m-0 mb-6 text-[#eef3ff]">Predictions Over Time</h3>
-                {trends.length === 0 ? (
+                {trendsUnavailable ? (
+                  <div className="h-[300px] flex items-center justify-center text-anomaly-amber font-mono text-sm border border-dashed border-[rgba(255,180,84,0.3)] rounded-xl">
+                    Telemetry Degraded / Unavailable
+                  </div>
+                ) : trends.length === 0 ? (
                   <div className="h-[300px] flex items-center justify-center text-[#c7d3ee] font-mono text-sm border border-dashed border-[rgba(150,190,255,0.2)] rounded-xl">
                     No trend data available.
                   </div>
@@ -353,18 +432,18 @@ export function Dashboard() {
                     <ResponsiveContainer width="100%" height="100%">
                       <LineChart data={trends} margin={{ top: 5, right: 5, left: 5, bottom: 5 }}>
                         <CartesianGrid strokeDasharray="3 3" stroke="rgba(150,190,255,0.1)" vertical={false} />
-                        <XAxis 
-                          dataKey="date" 
-                          stroke="#5c6f94" 
-                          fontSize={11} 
-                          tickMargin={10} 
+                        <XAxis
+                          dataKey="date"
+                          stroke="#5c6f94"
+                          fontSize={11}
+                          tickMargin={10}
                           tickFormatter={(val) => {
                             const d = new Date(val);
                             return isNaN(d.getTime()) ? val : `${d.getMonth()+1}/${d.getDate()}`;
                           }}
                         />
                         <YAxis stroke="#5c6f94" fontSize={11} tickMargin={10} width={40} />
-                        <Tooltip 
+                        <Tooltip
                           contentStyle={{ backgroundColor: 'rgba(8,12,22,0.9)', border: '1px solid rgba(150,190,255,0.2)', borderRadius: '8px' }}
                           itemStyle={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '12px' }}
                           labelStyle={{ color: '#8fa3c8', fontSize: '12px', marginBottom: '4px' }}
@@ -389,11 +468,11 @@ export function Dashboard() {
               <GlassCard className="p-7 overflow-hidden flex flex-col">
                 <div className="flex items-center justify-between mb-5">
                   <h3 className="text-base font-bold m-0 text-[#eef3ff]">Model Leaderboard</h3>
-                  <ExportMenu 
-                    data={filteredLeaderboard} 
-                    columns={lbColumns} 
-                    filename="leaderboard_export" 
-                    title="Model Leaderboard Export" 
+                  <ExportMenu
+                    data={filteredLeaderboard}
+                    columns={lbColumns}
+                    filename="leaderboard_export"
+                    title="Model Leaderboard Export"
                   />
                 </div>
 
@@ -401,9 +480,9 @@ export function Dashboard() {
                 <div className="flex flex-wrap gap-4 mb-5 p-4 rounded-xl bg-[rgba(150,190,255,0.03)] border border-[rgba(150,190,255,0.1)] items-end">
                   <div className="flex flex-col gap-1.5">
                     <span className="text-[10px] uppercase tracking-wider text-[#5c6f94] font-semibold">Search Name</span>
-                    <input 
-                      type="text" 
-                      placeholder="e.g. baseline" 
+                    <input
+                      type="text"
+                      placeholder="e.g. baseline"
                       value={lbSearch}
                       onChange={e => setLbSearch(e.target.value)}
                       className="bg-[rgba(12,16,28,0.6)] backdrop-blur-md border border-[rgba(150,190,255,0.2)] rounded-lg px-3.5 py-2 text-[13px] text-[#eef3ff] font-mono focus:border-primary-bright outline-none w-56 shadow-inner transition-colors hover:border-[rgba(90,200,250,0.5)] placeholder:text-[#5c6f94]"
@@ -411,16 +490,16 @@ export function Dashboard() {
                   </div>
                   <div className="flex flex-col gap-1.5">
                     <span className="text-[10px] uppercase tracking-wider text-[#5c6f94] font-semibold">Min ROC-AUC</span>
-                    <NumberInput 
+                    <NumberInput
                       step={0.01}
-                      placeholder="0.00" 
+                      placeholder="0.00"
                       value={lbMinRoc}
                       onChange={setLbMinRoc}
                       className="w-36"
                     />
                   </div>
                   <div className="flex items-center h-[36px] px-2 gap-2 cursor-pointer mb-0.5">
-                    <Switch 
+                    <Switch
                       checked={lbPromotedOnly}
                       onChange={setLbPromotedOnly}
                       label="Champion Only"
@@ -428,7 +507,11 @@ export function Dashboard() {
                   </div>
                 </div>
 
-                {filteredLeaderboard.length === 0 ? (
+                {leaderboardUnavailable ? (
+                  <div className="p-6 text-center text-anomaly-amber font-mono text-sm border border-dashed border-[rgba(255,180,84,0.3)] rounded-xl">
+                    Model Leaderboard Unavailable
+                  </div>
+                ) : filteredLeaderboard.length === 0 ? (
                   <div className="p-6 text-center text-[#c7d3ee] font-mono text-sm border border-dashed border-[rgba(150,190,255,0.2)] rounded-xl">
                     No models found matching criteria.
                   </div>
@@ -451,15 +534,15 @@ export function Dashboard() {
                           <tr key={row.run_id} className="border-b border-[rgba(150,190,255,0.06)] hover:bg-[rgba(150,190,255,0.03)] transition-colors">
                             <td className="p-2.5 text-[13px] font-semibold text-[#eef3ff]">
                               {row.display_name}
-                              <div className="font-mono text-[11px] text-[#c7d3ee] font-normal mt-0.5">{row.run_id.substring(0, 8)}</div>
+                              <div className="font-mono text-[11px] text-[#c7d3ee] font-normal mt-0.5">{row.run_id?.substring(0, 8)}</div>
                             </td>
                             <td className="p-2.5 font-mono text-xs text-[#c7d3ee]">
                               {new Date(row.run_date).toLocaleDateString()}
                             </td>
-                            <td className="p-2.5 font-mono text-[13px] text-right text-[#eef3ff]">{row.recall?.toFixed(4) ?? '-'}</td>
-                            <td className="p-2.5 font-mono text-[13px] text-right text-[#eef3ff]">{row.precision?.toFixed(4) ?? '-'}</td>
-                            <td className="p-2.5 font-mono text-[13px] text-right text-[#eef3ff]">{row.f1?.toFixed(4) ?? '-'}</td>
-                            <td className="p-2.5 font-mono text-[13px] text-right text-[#eef3ff]">{row.roc_auc?.toFixed(4) ?? '-'}</td>
+                            <td className="p-2.5 font-mono text-[13px] text-right text-[#eef3ff]">{row.recall?.toFixed(4) ?? '—'}</td>
+                            <td className="p-2.5 font-mono text-[13px] text-right text-[#eef3ff]">{row.precision?.toFixed(4) ?? '—'}</td>
+                            <td className="p-2.5 font-mono text-[13px] text-right text-[#eef3ff]">{row.f1?.toFixed(4) ?? '—'}</td>
+                            <td className="p-2.5 font-mono text-[13px] text-right text-[#eef3ff]">{row.roc_auc?.toFixed(4) ?? '—'}</td>
                             <td className="p-2.5 text-center">
                               {row.is_champion ? (
                                 <span className="inline-block px-2.5 py-[3px] rounded-full bg-[rgba(163,230,53,0.14)] border border-[rgba(163,230,53,0.4)] text-accent-bright text-[11px] font-mono">CHAMPION</span>
@@ -473,19 +556,19 @@ export function Dashboard() {
                     </table>
                   </div>
                 )}
-                {filteredLeaderboard.length > 0 && (
-                  <PaginationControls 
-                    totalRows={filteredLeaderboard.length} 
-                    rowsPerPage={lbRows} 
-                    currentPage={lbPage} 
-                    onPageChange={setLbPage} 
-                    onRowsPerPageChange={(v) => { setLbRows(v); setLbPage(1); }} 
+                {!leaderboardUnavailable && filteredLeaderboard.length > 0 && (
+                  <PaginationControls
+                    totalRows={filteredLeaderboard.length}
+                    rowsPerPage={lbRows}
+                    currentPage={lbPage}
+                    onPageChange={setLbPage}
+                    onRowsPerPageChange={(v) => { setLbRows(v); setLbPage(1); }}
                   />
                 )}
               </GlassCard>
             </motion.div>
 
-            {/* Recent Predictions Table */}
+            {/* Your Private Prediction History Table */}
             <motion.div
               initial={{ opacity: 0, y: 20 }}
               animate={{ opacity: 1, y: 0 }}
@@ -493,12 +576,12 @@ export function Dashboard() {
             >
               <GlassCard className="p-7 overflow-hidden flex flex-col">
                 <div className="flex items-center justify-between mb-5">
-                  <h3 className="text-base font-bold m-0 text-[#eef3ff]">Recent Predictions</h3>
-                  <ExportMenu 
-                    data={filteredRecent} 
-                    columns={recColumns} 
-                    filename="predictions_export" 
-                    title="Telemetry Predictions Export" 
+                  <h3 className="text-base font-bold m-0 text-[#eef3ff]">Your Private Prediction History</h3>
+                  <ExportMenu
+                    data={filteredRecent}
+                    columns={recColumns}
+                    filename="predictions_export"
+                    title="Telemetry Predictions Export"
                   />
                 </div>
 
@@ -506,8 +589,8 @@ export function Dashboard() {
                 <div className="flex flex-wrap gap-4 mb-5 p-4 rounded-xl bg-[rgba(150,190,255,0.03)] border border-[rgba(150,190,255,0.1)] items-end">
                   <div className="flex flex-col gap-1.5 z-20">
                     <span className="text-[10px] uppercase tracking-wider text-[#5c6f94] font-semibold">Verdict</span>
-                    <Select 
-                      value={recVerdict} 
+                    <Select
+                      value={recVerdict}
                       onChange={setRecVerdict}
                       options={[
                         { label: 'All', value: 'ALL' },
@@ -519,8 +602,8 @@ export function Dashboard() {
                   </div>
                   <div className="flex flex-col gap-1.5 z-10">
                     <span className="text-[10px] uppercase tracking-wider text-[#5c6f94] font-semibold">Anomaly</span>
-                    <Select 
-                      value={recAnomaly} 
+                    <Select
+                      value={recAnomaly}
                       onChange={setRecAnomaly}
                       options={[
                         { label: 'All', value: 'ALL' },
@@ -532,9 +615,9 @@ export function Dashboard() {
                   </div>
                   <div className="flex flex-col gap-1.5">
                     <span className="text-[10px] uppercase tracking-wider text-[#5c6f94] font-semibold">Min Confidence (%)</span>
-                    <NumberInput 
+                    <NumberInput
                       step={1}
-                      placeholder="0" 
+                      placeholder="0"
                       value={recMinConf}
                       onChange={setRecMinConf}
                       className="w-44"
@@ -542,7 +625,24 @@ export function Dashboard() {
                   </div>
                 </div>
 
-                {filteredRecent.length === 0 ? (
+                {recentAuthRequired ? (
+                  <div className="p-8 text-center border border-dashed border-[rgba(150,190,255,0.25)] rounded-xl flex flex-col items-center gap-3">
+                    <Lock size={22} className="text-primary-bright" />
+                    <p className="text-sm text-[#c7d3ee] font-mono m-0">
+                      Sign in to view your private prediction history.
+                    </p>
+                    <Link
+                      to="/login"
+                      className="inline-flex items-center px-5 py-2 rounded-full bg-[rgba(90,200,250,0.16)] border border-[rgba(90,200,250,0.4)] text-xs font-mono font-semibold text-[#eef3ff] hover:bg-[rgba(90,200,250,0.25)] transition-colors"
+                    >
+                      Sign In
+                    </Link>
+                  </div>
+                ) : recentUnavailable ? (
+                  <div className="p-6 text-center text-anomaly-amber font-mono text-sm border border-dashed border-[rgba(255,180,84,0.3)] rounded-xl">
+                    Telemetry Degraded / Unavailable
+                  </div>
+                ) : filteredRecent.length === 0 ? (
                   <div className="p-6 text-center text-[#c7d3ee] font-mono text-sm border border-dashed border-[rgba(150,190,255,0.2)] rounded-xl">
                     No predictions found matching filters.
                   </div>
@@ -569,10 +669,10 @@ export function Dashboard() {
                             <td className="p-2.5 font-mono text-[12px] text-[#eef3ff]">
                               {row.estimated_diameter_min_km && row.estimated_diameter_max_km
                                 ? ((row.estimated_diameter_min_km + row.estimated_diameter_max_km) / 2).toFixed(3)
-                                : '-'}
+                                : '—'}
                             </td>
-                            <td className="p-2.5 font-mono text-[12px] text-right text-[#eef3ff]">{row.relative_velocity_kmph?.toLocaleString(undefined, { maximumFractionDigits: 0 }) ?? '-'}</td>
-                            <td className="p-2.5 font-mono text-[12px] text-right text-[#eef3ff]">{row.miss_distance_km?.toLocaleString(undefined, { maximumFractionDigits: 0 }) ?? '-'}</td>
+                            <td className="p-2.5 font-mono text-[12px] text-right text-[#eef3ff]">{row.relative_velocity_kmph?.toLocaleString(undefined, { maximumFractionDigits: 0 }) ?? '—'}</td>
+                            <td className="p-2.5 font-mono text-[12px] text-right text-[#eef3ff]">{row.miss_distance_km?.toLocaleString(undefined, { maximumFractionDigits: 0 }) ?? '—'}</td>
                             <td className="p-2.5 text-center">
                               {row.is_hazardous ? (
                                 <span className="text-hazard-red text-[12px] font-bold">HAZARD</span>
@@ -581,7 +681,7 @@ export function Dashboard() {
                               )}
                             </td>
                             <td className="p-2.5 font-mono text-[12px] text-right text-[#eef3ff]">
-                              {row.confidence != null ? (row.confidence * 100).toFixed(1) + '%' : '-'}
+                              {row.confidence != null ? (row.confidence * 100).toFixed(1) + '%' : '—'}
                             </td>
                             <td className="p-2.5 text-center">
                               {row.is_anomaly ? (
@@ -596,18 +696,18 @@ export function Dashboard() {
                     </table>
                   </div>
                 )}
-                {filteredRecent.length > 0 && (
-                  <PaginationControls 
-                    totalRows={filteredRecent.length} 
-                    rowsPerPage={recRows} 
-                    currentPage={recPage} 
-                    onPageChange={setRecPage} 
-                    onRowsPerPageChange={(v) => { setRecRows(v); setRecPage(1); }} 
+                {!recentAuthRequired && !recentUnavailable && filteredRecent.length > 0 && (
+                  <PaginationControls
+                    totalRows={filteredRecent.length}
+                    rowsPerPage={recRows}
+                    currentPage={recPage}
+                    onPageChange={setRecPage}
+                    onRowsPerPageChange={(v) => { setRecRows(v); setRecPage(1); }}
                   />
                 )}
               </GlassCard>
             </motion.div>
-            
+
           </>
         )}
       </main>

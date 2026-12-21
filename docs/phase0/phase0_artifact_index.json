@@ -1,0 +1,55 @@
+{
+  "phase": "phase_0_foundational_recovery",
+  "generated_at_utc": "2026-12-21T04:47:33.448448+00:00",
+  "git_head_reconciled": "8fc04cfe29321eb8ee8a946248cc7b439e06339f",
+  "artifacts": [
+    {
+      "role": "MASTER_DOCS_INDEX",
+      "relative_path": "docs/README.md",
+      "size_bytes": 4271,
+      "sha256": "3ef1e325606598748b44786fabc2a952275475eabf2b6cdacaa125a2c74a380e"
+    },
+    {
+      "role": "PHASE_0_COMPLETION_REPORT",
+      "relative_path": "docs/phase0/PHASE_0_COMPLETION_REPORT.md",
+      "size_bytes": 17728,
+      "sha256": "ad2ba15dd18a32a060fd46921b160e966e86236d52c68bcba09bdf77e655c9ac"
+    },
+    {
+      "role": "HISTORICAL_ARCHIVE_MANIFEST_MD",
+      "relative_path": "docs/phase0/HISTORICAL_ARCHIVE_MANIFEST.md",
+      "size_bytes": 7859,
+      "sha256": "4a38bc08bf413f31217a28ef2c096af5a1e041a454901bf7e293a4be23a7d903"
+    },
+    {
+      "role": "HISTORICAL_ARCHIVE_MANIFEST_JSON",
+      "relative_path": "docs/phase0/HISTORICAL_ARCHIVE_MANIFEST.json",
+      "size_bytes": 271078,
+      "sha256": "2e904e633e695e70a31b3a24f097804fdcdc063fa3753c76dd8cfe0b04e50283"
+    },
+    {
+      "role": "ACTIVE_RISK_REGISTER",
+      "relative_path": "docs/phase0/RISK_REGISTER.md",
+      "size_bytes": 17200,
+      "sha256": "f2769545a3f3f0ef55096b860f0d2445e777429429a4d0619bc82203511d97c8"
+    },
+    {
+      "role": "PHASE_1_IMPLEMENTATION_PLAN",
+      "relative_path": "docs/phase0/PHASE_1_IMPLEMENTATION_PLAN.md",
+      "size_bytes": 13404,
+      "sha256": "5bb9d51e7eb0bc4e53e202938ff9a6a15028faa4bf86c8529fc753aebbfc1240"
+    },
+    {
+      "role": "ARCHIVED_AUDIT_NOTICE",
+      "relative_path": "docs/archive/audit_2026-12-14/README.md",
+      "size_bytes": 991,
+      "sha256": "d5a3efad64a9f3a15334b6c26f5d80f6339524aeefdb49a54fce807ebc79cc6c"
+    },
+    {
+      "role": "DVC_RECOVERY_SCRIPT",
+      "relative_path": "scripts/phase0_recover_dvc_archive.py",
+      "size_bytes": 23015,
+      "sha256": "6134e848ebd636c551f7e3f0ee762ecb67874e00a348115ad4bcdbf03354da10"
+    }
+  ]
+}
