@@ -25,21 +25,6 @@ logger.add(
     enqueue=True,
 )
 
-# ---------------------------------------------------------------------------
-# Phase 6 — Admin Dashboard Sink
-# Writes INFO+ logs to /tmp/asteroid_api.log so the Streamlit admin dashboard
-# can tail a single, stable path without needing access to the project LOGS_DIR.
-# Rotated at 10 MB to prevent unbounded growth inside the container's tmpfs.
-# ---------------------------------------------------------------------------
-logger.add(
-    "/tmp/asteroid_api.log",
-    format=LOG_FORMAT,
-    level="INFO",
-    rotation="10 MB",
-    retention="3 days",
-    enqueue=True,
-)
-
 
 def get_logger():
     """Returns the configured loguru logger."""

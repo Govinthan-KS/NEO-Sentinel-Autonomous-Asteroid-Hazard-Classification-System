@@ -44,3 +44,9 @@ class PredictionError(AsteroidPipelineError):
     """Raised when a prediction fails during API request."""
 
     pass
+
+
+class DatabaseTelemetryError(AsteroidPipelineError):
+    """Raised when the telemetry PostgreSQL database is unavailable or fails."""
+
+    pass

@@ -1,17 +1,26 @@
 import datetime
-from fastapi import APIRouter
-from mlflow.tracking import MlflowClient
-from typing import List
+import threading
+import time
+from typing import Any, List
 
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import JSONResponse
+from mlflow.tracking import MlflowClient
+
+from asteroid_classifier.api.auth import get_current_user, hash_identifier
 from asteroid_classifier.api.schemas import (
     ChampionMetricsResponse,
-    LeaderboardRun,
     DashboardSummaryResponse,
+    LeaderboardRun,
     RecentPrediction,
-    TrendPoint
+    TrendPoint,
 )
-from asteroid_classifier.data.prediction_logger import get_db_pool
+from asteroid_classifier.core.exceptions import DatabaseTelemetryError
 from asteroid_classifier.core.logging import get_logger
+from asteroid_classifier.data.prediction_logger import (
+    get_db_connection,
+    is_user_id_column_present,
+)
 
 router = APIRouter()
 logger = get_logger()
@@ -19,88 +28,142 @@ logger = get_logger()
 MODEL_NAME = "asteroid-hazard-classifier"
 CHAMPION_ALIAS = "champion"
 
-@router.get("/champion", response_model=ChampionMetricsResponse)
-async def get_champion_metrics():
-    try:
-        client = MlflowClient()
-        mv = client.get_model_version_by_alias(name=MODEL_NAME, alias=CHAMPION_ALIAS)
-        run = client.get_run(mv.run_id)
-        metrics = run.data.metrics
-        params = run.data.params
-        
-        now = datetime.datetime.now(datetime.timezone.utc)
-        
-        trained_date = None
-        days_since_trained = None
-        if run.info.start_time:
-            ts = datetime.datetime.fromtimestamp(run.info.start_time / 1000.0, tz=datetime.timezone.utc)
-            trained_date = ts.isoformat()
-            days_since_trained = (now - ts).days
 
-        last_challenged_date = None
-        days_since_last_challenge = None
-        
-        experiment = client.get_experiment_by_name("asteroid-hazard-classification")
-        if experiment:
-            recent_runs = client.search_runs(
-                experiment_ids=[experiment.experiment_id],
-                order_by=["start_time DESC"],
-                max_results=1,
-            )
-            if recent_runs and recent_runs[0].info.start_time:
-                recent_ts = datetime.datetime.fromtimestamp(recent_runs[0].info.start_time / 1000.0, tz=datetime.timezone.utc)
-                last_challenged_date = recent_ts.isoformat()
-                days_since_last_challenge = (now - recent_ts).days
+class _BoundedTTLCache:
+    """Thread-safe bounded TTL cache for MLflow Registry/Experiment queries."""
 
-        return ChampionMetricsResponse(
-            version=mv.version,
-            run_id=mv.run_id,
-            recall=metrics.get("test_recall", metrics.get("recall")),
-            f1=metrics.get("test_f1", metrics.get("f1")),
-            roc_auc=metrics.get("test_roc_auc", metrics.get("roc_auc")),
-            dvc_hash=params.get("data_dvc_hash", "—"),
-            model_name=MODEL_NAME,
-            run_name=run.info.run_name,
-            trained_date=trained_date,
-            days_since_trained=days_since_trained,
-            last_challenged_date=last_challenged_date,
-            days_since_last_challenge=days_since_last_challenge
-        )
-    except Exception as e:
-        logger.error(f"Failed to fetch champion metrics: {e}")
-        return ChampionMetricsResponse()
+    def __init__(self, maxsize: int = 32, ttl_seconds: float = 90.0):
+        self._maxsize = maxsize
+        self._ttl = ttl_seconds
+        self._lock = threading.Lock()
+        self._store: dict[str, tuple[float, Any]] = {}
 
-@router.get("/leaderboard", response_model=List[LeaderboardRun])
-async def get_leaderboard():
-    try:
-        client = MlflowClient()
-        champion_run_id = ""
-        try:
-            mv = client.get_model_version_by_alias(name=MODEL_NAME, alias=CHAMPION_ALIAS)
-            champion_run_id = mv.run_id
-        except:
-            pass
+    def get(self, key: str) -> tuple[bool, Any]:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None:
+                return False, None
+            ts, value = entry
+            if now - ts <= self._ttl:
+                return True, value
+            return False, value
 
-        experiment = client.get_experiment_by_name("asteroid-hazard-classification")
-        if not experiment:
-            return []
+    def get_stale(self, key: str) -> tuple[bool, Any]:
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None:
+                return False, None
+            return True, entry[1]
 
-        runs = client.search_runs(
+    def set(self, key: str, value: Any) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if len(self._store) >= self._maxsize and key not in self._store:
+                oldest_key = min(self._store.items(), key=lambda kv: kv[1][0])[0]
+                del self._store[oldest_key]
+            self._store[key] = (now, value)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+
+
+_mlflow_cache = _BoundedTTLCache(maxsize=32, ttl_seconds=90.0)
+
+
+def _degraded_response(error_code: str, message: str, status_code: int = 503) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "status": "degraded",
+            "error": error_code,
+            "message": message,
+            "db_healthy": False,
+        },
+    )
+
+
+def _fetch_champion_from_mlflow() -> ChampionMetricsResponse:
+    client = MlflowClient()
+    mv = client.get_model_version_by_alias(name=MODEL_NAME, alias=CHAMPION_ALIAS)
+    run = client.get_run(mv.run_id)
+    metrics = run.data.metrics
+    params = run.data.params
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    trained_date = None
+    days_since_trained = None
+    if run.info.start_time:
+        ts = datetime.datetime.fromtimestamp(run.info.start_time / 1000.0, tz=datetime.timezone.utc)
+        trained_date = ts.isoformat()
+        days_since_trained = (now - ts).days
+
+    last_challenged_date = None
+    days_since_last_challenge = None
+    experiment = client.get_experiment_by_name("asteroid-hazard-classification")
+    if experiment:
+        recent_runs = client.search_runs(
             experiment_ids=[experiment.experiment_id],
-            filter_string="tags.run_type = 'child' and tags.run_environment = 'github-actions'",
             order_by=["start_time DESC"],
-            max_results=20,
+            max_results=1,
         )
-
-        results = []
-        for run in runs:
-            m = run.data.metrics
-            ts = run.info.start_time
-            run_date = (
-                datetime.datetime.fromtimestamp(ts / 1000.0, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-                if ts else "—"
+        if recent_runs and recent_runs[0].info.start_time:
+            recent_ts = datetime.datetime.fromtimestamp(
+                recent_runs[0].info.start_time / 1000.0, tz=datetime.timezone.utc
             )
-            results.append(LeaderboardRun(
+            last_challenged_date = recent_ts.isoformat()
+            days_since_last_challenge = (now - recent_ts).days
+
+    return ChampionMetricsResponse(
+        version=str(mv.version),
+        run_id=mv.run_id,
+        recall=metrics.get("test_recall", metrics.get("recall")),
+        f1=metrics.get("test_f1", metrics.get("f1")),
+        roc_auc=metrics.get("test_roc_auc", metrics.get("roc_auc")),
+        dvc_hash=params.get("data_dvc_hash", "—"),
+        model_name=MODEL_NAME,
+        run_name=run.info.run_name,
+        trained_date=trained_date,
+        days_since_trained=days_since_trained,
+        last_challenged_date=last_challenged_date,
+        days_since_last_challenge=days_since_last_challenge,
+    )
+
+
+def _fetch_leaderboard_from_mlflow() -> List[LeaderboardRun]:
+    client = MlflowClient()
+    champion_run_id = ""
+    try:
+        mv = client.get_model_version_by_alias(name=MODEL_NAME, alias=CHAMPION_ALIAS)
+        champion_run_id = mv.run_id
+    except Exception:
+        pass
+
+    experiment = client.get_experiment_by_name("asteroid-hazard-classification")
+    if not experiment:
+        return []
+
+    runs = client.search_runs(
+        experiment_ids=[experiment.experiment_id],
+        filter_string="tags.run_type = 'child' and tags.run_environment = 'github-actions'",
+        order_by=["start_time DESC"],
+        max_results=20,
+    )
+
+    results = []
+    for run in runs:
+        m = run.data.metrics
+        ts = run.info.start_time
+        run_date = (
+            datetime.datetime.fromtimestamp(ts / 1000.0, tz=datetime.timezone.utc).strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+            if ts
+            else "—"
+        )
+        results.append(
+            LeaderboardRun(
                 run_id=run.info.run_id,
                 display_name=run.info.run_name,
                 recall=m.get("test_recall", m.get("recall")),
@@ -108,145 +171,228 @@ async def get_leaderboard():
                 f1=m.get("test_f1", m.get("f1")),
                 roc_auc=m.get("test_roc_auc", m.get("roc_auc")),
                 run_date=run_date,
-                is_champion=(run.info.run_id == champion_run_id)
-            ))
+                is_champion=(run.info.run_id == champion_run_id),
+            )
+        )
+    return results
+
+
+@router.get("/champion", response_model=ChampionMetricsResponse)
+def get_champion_metrics(request: Request):
+    predictor = getattr(request.app.state, "predictor", None)
+    loaded_run_id = getattr(predictor, "run_id", None) if predictor else None
+    loaded_version = getattr(predictor, "model_version", None) if predictor else None
+
+    fresh, cached = _mlflow_cache.get("champion")
+    if fresh and cached is not None:
+        resp = cached.model_copy()
+    else:
+        try:
+            resp = _fetch_champion_from_mlflow()
+            _mlflow_cache.set("champion", resp)
+        except Exception as exc:
+            logger.error(f"Failed to fetch champion metrics: {type(exc).__name__}")
+            has_stale, stale_val = _mlflow_cache.get_stale("champion")
+            if has_stale and stale_val is not None:
+                resp = stale_val.model_copy()
+            else:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "status": "degraded",
+                        "error": "mlflow_unavailable",
+                        "message": "MLflow registry metrics are temporarily unavailable.",
+                        "loaded_run_id": loaded_run_id,
+                        "loaded_version": loaded_version,
+                    },
+                )
+
+    resp.loaded_run_id = loaded_run_id
+    resp.loaded_version = loaded_version
+    resp.serving_matches_registry = (
+        bool(loaded_run_id and resp.run_id and loaded_run_id == resp.run_id)
+        if loaded_run_id is not None
+        else None
+    )
+    return resp
+
+
+@router.get("/leaderboard", response_model=List[LeaderboardRun])
+def get_leaderboard():
+    fresh, cached = _mlflow_cache.get("leaderboard")
+    if fresh and cached is not None:
+        return cached
+
+    try:
+        results = _fetch_leaderboard_from_mlflow()
+        _mlflow_cache.set("leaderboard", results)
         return results
-    except Exception as e:
-        logger.error(f"Failed to fetch leaderboard: {e}")
-        return []
+    except Exception as exc:
+        logger.error(f"Failed to fetch leaderboard: {type(exc).__name__}")
+        has_stale, stale_val = _mlflow_cache.get_stale("leaderboard")
+        if has_stale and stale_val is not None:
+            return stale_val
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "degraded",
+                "error": "mlflow_unavailable",
+                "message": "MLflow experiment leaderboard is temporarily unavailable.",
+            },
+        )
+
 
 @router.get("/summary", response_model=DashboardSummaryResponse)
-async def get_summary():
-    pool = get_db_pool()
-    if not pool:
-        return DashboardSummaryResponse(total_predictions=0, hazard_rate=0.0, anomaly_rate=0.0, current_model_run_id=None)
-    
-    conn = None
+def get_summary():
+    """Public privacy-safe aggregate summary across all predictions."""
     try:
-        conn = pool.getconn()
-        with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*) FROM predictions")
-            total = cur.fetchone()[0]
-            
-            cur.execute("SELECT COUNT(*) FROM predictions WHERE is_hazardous = true")
-            hazards = cur.fetchone()[0]
-            
-            cur.execute("SELECT COUNT(*) FROM predictions WHERE is_anomaly = true")
-            anomalies = cur.fetchone()[0]
-            
-            cur.execute("SELECT COUNT(*) FROM predictions WHERE is_anomaly IS NOT NULL")
-            anomaly_total = cur.fetchone()[0]
-            
-            cur.execute("SELECT model_run_id FROM predictions ORDER BY created_at DESC LIMIT 1")
-            row = cur.fetchone()
-            current_model_run_id = row[0] if row else None
-            
-            hazard_rate = (hazards / total) if total > 0 else 0.0
-            anomaly_rate = (anomalies / anomaly_total) if anomaly_total > 0 else 0.0
-            
-            return DashboardSummaryResponse(
-                total_predictions=total,
-                hazard_rate=hazard_rate,
-                anomaly_rate=anomaly_rate,
-                current_model_run_id=current_model_run_id
-            )
-    except Exception as e:
-        logger.error(f"Failed to fetch summary: {type(e).__name__}")
-        return DashboardSummaryResponse(total_predictions=0, hazard_rate=0.0, anomaly_rate=0.0, current_model_run_id=None)
-    finally:
-        if conn:
-            pool.putconn(conn)
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        COUNT(*),
+                        SUM(CASE WHEN is_hazardous = true THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN is_anomaly = true THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN is_anomaly IS NOT NULL THEN 1 ELSE 0 END),
+                        (SELECT model_run_id FROM predictions ORDER BY created_at DESC LIMIT 1)
+                    FROM predictions
+                    """
+                )
+                row = cur.fetchone()
+    except DatabaseTelemetryError as exc:
+        logger.error(f"Failed to fetch dashboard summary: {type(exc).__name__}")
+        return _degraded_response(
+            "telemetry_unavailable",
+            "Telemetry database is currently unavailable.",
+        )
+
+    total = int(row[0] or 0) if row else 0
+    hazards = int(row[1] or 0) if row else 0
+    anomalies = int(row[2] or 0) if row else 0
+    anomaly_total = int(row[3] or 0) if row else 0
+    current_model_run_id = row[4] if row else None
+
+    return DashboardSummaryResponse(
+        total_predictions=total,
+        hazard_rate=(hazards / total) if total > 0 else 0.0,
+        anomaly_rate=(anomalies / anomaly_total) if anomaly_total > 0 else 0.0,
+        current_model_run_id=current_model_run_id,
+    )
+
 
 @router.get("/recent", response_model=List[RecentPrediction])
-async def get_recent(limit: int = 20):
-    limit = min(max(1, limit), 50)
-    pool = get_db_pool()
-    if not pool:
-        return []
-        
-    conn = None
+def get_recent(
+    limit: int = Query(default=20, ge=1, le=50),
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    Private per-user prediction history.
+    Requires valid authentication and enforces `user_id = current_user['user_id']`
+    server-side. Fails closed with 503 if migration 0002 (user_id column) is not
+    yet applied so unattributed legacy records can never be exposed to users.
+    """
+    user_id = current_user.get("user_id")
+    if not user_id:
+        return JSONResponse(status_code=401, content={"detail": "User ID missing in token."})
+
     try:
-        conn = pool.getconn()
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT 
-                    created_at,
-                    absolute_magnitude_h,
-                    estimated_diameter_min_km,
-                    estimated_diameter_max_km,
-                    relative_velocity_kmph,
-                    miss_distance_km,
-                    orbiting_body,
-                    is_hazardous,
-                    confidence,
-                    is_anomaly,
-                    anomaly_score,
-                    model_run_id
-                FROM predictions 
-                ORDER BY created_at DESC 
-                LIMIT %s
-            """, (limit,))
-            rows = cur.fetchall()
-            
-            results = []
-            for r in rows:
-                results.append(RecentPrediction(
-                    timestamp=r[0].isoformat() if r[0] else "",
-                    absolute_magnitude_h=r[1],
-                    estimated_diameter_min_km=r[2],
-                    estimated_diameter_max_km=r[3],
-                    relative_velocity_kmph=r[4],
-                    miss_distance_km=r[5],
-                    orbiting_body=r[6],
-                    is_hazardous=r[7],
-                    confidence=r[8],
-                    is_anomaly=r[9],
-                    anomaly_score=r[10],
-                    model_run_id=r[11]
-                ))
-            return results
-    except Exception as e:
-        logger.error(f"Failed to fetch recent predictions: {type(e).__name__}")
-        return []
-    finally:
-        if conn:
-            pool.putconn(conn)
+        with get_db_connection() as conn:
+            has_uid = is_user_id_column_present()
+            if not has_uid:
+                logger.warning(
+                    f"Blocking /dashboard/recent for user ref {hash_identifier(user_id)}: "
+                    "predictions.user_id column absent (migration 0002 required)."
+                )
+                return _degraded_response(
+                    "privacy_migration_required",
+                    "Per-user prediction history requires database migration 0002.",
+                )
+
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        created_at,
+                        absolute_magnitude_h,
+                        estimated_diameter_min_km,
+                        estimated_diameter_max_km,
+                        relative_velocity_kmph,
+                        miss_distance_km,
+                        orbiting_body,
+                        is_hazardous,
+                        confidence,
+                        is_anomaly,
+                        anomaly_score,
+                        model_run_id
+                    FROM predictions
+                    WHERE user_id = %s
+                    ORDER BY created_at DESC
+                    LIMIT %s
+                    """,
+                    (user_id, limit),
+                )
+                rows = cur.fetchall()
+    except DatabaseTelemetryError as exc:
+        logger.error(f"Failed to fetch recent predictions: {type(exc).__name__}")
+        return _degraded_response(
+            "telemetry_unavailable",
+            "Telemetry database is currently unavailable.",
+        )
+
+    return [
+        RecentPrediction(
+            timestamp=r[0].isoformat() if r[0] else "",
+            absolute_magnitude_h=r[1],
+            estimated_diameter_min_km=r[2],
+            estimated_diameter_max_km=r[3],
+            relative_velocity_kmph=r[4],
+            miss_distance_km=r[5],
+            orbiting_body=r[6],
+            is_hazardous=r[7],
+            confidence=r[8],
+            is_anomaly=r[9],
+            anomaly_score=r[10],
+            model_run_id=r[11],
+        )
+        for r in rows
+    ]
+
 
 @router.get("/trends", response_model=List[TrendPoint])
-async def get_trends():
-    pool = get_db_pool()
-    if not pool:
-        return []
-        
-    conn = None
+def get_trends(days: int = Query(default=30, ge=1, le=365)):
+    """Public privacy-safe aggregate daily trend series."""
     try:
-        conn = pool.getconn()
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT 
-                    date_trunc('day', created_at) as day,
-                    COUNT(*) as total,
-                    SUM(CASE WHEN is_hazardous = true THEN 1 ELSE 0 END) as hazardous,
-                    SUM(CASE WHEN is_anomaly = true THEN 1 ELSE 0 END) as anomalies
-                FROM predictions
-                WHERE created_at >= NOW() - INTERVAL '30 days'
-                GROUP BY day
-                ORDER BY day ASC
-            """)
-            rows = cur.fetchall()
-            
-            results = []
-            for r in rows:
-                results.append(TrendPoint(
-                    date=r[0].strftime("%Y-%m-%d") if r[0] else "",
-                    total=int(r[1]) if r[1] else 0,
-                    hazardous=int(r[2]) if r[2] else 0,
-                    anomalies=int(r[3]) if r[3] else 0
-                ))
-            return results
-    except Exception as e:
-        logger.error(f"Failed to fetch trends: {type(e).__name__}")
-        return []
-    finally:
-        if conn:
-            pool.putconn(conn)
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        date_trunc('day', created_at) AS day,
+                        COUNT(*) AS total,
+                        SUM(CASE WHEN is_hazardous = true THEN 1 ELSE 0 END) AS hazardous,
+                        SUM(CASE WHEN is_anomaly = true THEN 1 ELSE 0 END) AS anomalies
+                    FROM predictions
+                    WHERE created_at >= NOW() - make_interval(days => %s)
+                    GROUP BY day
+                    ORDER BY day ASC
+                    """,
+                    (days,),
+                )
+                rows = cur.fetchall()
+    except DatabaseTelemetryError as exc:
+        logger.error(f"Failed to fetch dashboard trends: {type(exc).__name__}")
+        return _degraded_response(
+            "telemetry_unavailable",
+            "Telemetry database is currently unavailable.",
+        )
+
+    return [
+        TrendPoint(
+            date=r[0].strftime("%Y-%m-%d") if r[0] else "",
+            total=int(r[1]) if r[1] else 0,
+            hazardous=int(r[2]) if r[2] else 0,
+            anomalies=int(r[3]) if r[3] else 0,
+        )
+        for r in rows
+    ]

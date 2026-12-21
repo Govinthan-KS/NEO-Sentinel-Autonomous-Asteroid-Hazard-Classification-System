@@ -5,7 +5,7 @@ description = "Autonomous asteroid hazard classification MLOps pipeline"
 authors = [
     {name = "Govinthan K S", email = "govinthanks.aiml2023@citchennai.net"}
 ]
-license = "MIT"
+license = "Apache-2.0"
 requires-python = ">=3.12.1,<3.13"
 dependencies = [
     "pandas>=2.2.1,<3.0.0",

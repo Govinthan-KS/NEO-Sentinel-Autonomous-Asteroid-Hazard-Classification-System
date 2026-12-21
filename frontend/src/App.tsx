@@ -1,4 +1,4 @@
-import { BrowserRouter as Router, Routes, Route, useLocation } from 'react-router-dom';
+import { BrowserRouter as Router, Routes, Route, useLocation, Link } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Home } from './pages/Home';
 import { Predict } from './pages/Predict';
@@ -8,6 +8,10 @@ import { PrivacyPolicy } from './pages/PrivacyPolicy';
 import { TermsOfService } from './pages/TermsOfService';
 import { License } from './pages/License';
 import { Contact } from './pages/Contact';
+import { Navbar } from './components/layout/Navbar';
+import { Footer } from './components/layout/Footer';
+import { AnimatedBackground } from './components/layout/AnimatedBackground';
+import { GlassCard } from './components/ui/GlassCard';
 
 import { ProtectedRoute } from './components/auth/ProtectedRoute';
 import { AuthProvider } from './context/AuthContext';
@@ -105,6 +109,37 @@ function AnimatedRoutes() {
               <Contact />
             </motion.div>
           } 
+        />
+        <Route
+          path="*"
+          element={
+            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.3 }}>
+              <div className="relative min-h-screen flex flex-col bg-[#05070d]">
+                <AnimatedBackground />
+                <Navbar />
+                <main className="flex-1 relative z-10 flex items-center justify-center px-6 py-20">
+                  <GlassCard className="max-w-md w-full p-8 text-center">
+                    <div className="font-mono text-xs tracking-[0.16em] text-primary-bright uppercase mb-3">
+                      Trajectory Not Found · 404
+                    </div>
+                    <h1 className="text-3xl font-bold text-[#eef3ff] mb-3">
+                      Signal Lost in Deep Space
+                    </h1>
+                    <p className="text-sm text-text-secondary mb-7 leading-relaxed">
+                      The telemetry route you requested does not exist or has drifted out of orbit.
+                    </p>
+                    <Link
+                      to="/"
+                      className="inline-flex items-center justify-center px-6 py-3 rounded-full bg-gradient-to-r from-[rgba(90,200,250,0.22)] to-[rgba(163,230,53,0.18)] border border-[rgba(150,190,255,0.35)] text-sm font-semibold text-[#eef3ff] hover:border-primary transition-colors"
+                    >
+                      Return to Mission Control
+                    </Link>
+                  </GlassCard>
+                </main>
+                <Footer />
+              </div>
+            </motion.div>
+          }
         />
       </Routes>
     </AnimatePresence>

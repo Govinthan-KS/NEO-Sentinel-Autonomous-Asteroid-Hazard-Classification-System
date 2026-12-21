@@ -36,6 +36,10 @@ on:
     # The Discord bot sends a POST to /repos/{owner}/{repo}/actions/workflows/retrain.yml/dispatches
     # with Authorization: token $GITHUB_TOKEN — ensure GITHUB_TOKEN has 'actions: write' scope.
 
+concurrency:
+  group: retrain-pipeline
+  cancel-in-progress: false
+
 # ── Permissions ─────────────────────────────────────────────────────────────
 # 'actions: write'   → required for workflow_dispatch and calling deploy.yml
 # 'contents: write'  → required by deploy.yml (git push to HF remote) when

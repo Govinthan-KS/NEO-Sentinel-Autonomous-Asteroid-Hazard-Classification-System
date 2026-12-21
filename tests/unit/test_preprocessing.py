@@ -1,6 +1,5 @@
 import pytest
 import pandas as pd
-import numpy as np
 from asteroid_classifier.data.preprocessing import build_preprocessor
 
 def test_preprocessor_handles_unseen_categories():

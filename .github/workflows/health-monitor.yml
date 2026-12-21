@@ -1,0 +1,229 @@
+# ============================================================
+# health-monitor.yml — Scheduled Production Health & Dependency Monitor
+# ============================================================
+# Genuine operational observability workflow (NOT artificial empty
+# keepalive traffic): verifies liveness (/health), model & DB readiness
+# (/ready), and upstream dependencies (/health/dependencies), writes a
+# structured status summary to $GITHUB_STEP_SUMMARY, sends redacted
+# Discord alerts on degradation, and fails the workflow when unhealthy.
+#
+# Repository variables required (GitHub Actions -> Variables):
+#   - HF_SPACE_HOST       -> Public Space hostname (e.g. owner-space-name.hf.space)
+#
+# Secrets optional (GitHub Secrets):
+#   - DISCORD_WEBHOOK_URL -> Discord webhook for redacted failure alerts
+# ============================================================
+
+name: Production Health & Dependency Monitor
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+on:
+  schedule:
+    # Daily at 09:00 UTC
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: health-monitor
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  monitor-production-health:
+    name: Probe Health, Readiness & Dependencies
+    runs-on: ubuntu-latest
+
+    env:
+      HF_SPACE_HOST: ${{ vars.HF_SPACE_HOST }}
+      DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+      GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+    steps:
+      - name: Probe /health, /ready, and /health/dependencies
+        run: |
+          if [ -z "${HF_SPACE_HOST}" ]; then
+            echo "::warning::Repository variable HF_SPACE_HOST is not set. Skipping production health monitoring."
+            {
+              echo "### Production Health Monitor"
+              echo ""
+              echo "> **Skipped:** Repository variable \`HF_SPACE_HOST\` is not configured."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          python3 - <<'PYEOF'
+          import datetime
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          raw_host = os.environ["HF_SPACE_HOST"].strip()
+          host = raw_host.removeprefix("https://").removeprefix("http://").rstrip("/")
+          base_url = f"https://{host}"
+          webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+          run_url = os.environ.get("GITHUB_RUN_URL", "")
+          checked_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+          def probe(path: str, timeout: int = 15):
+              start = time.monotonic()
+              req = urllib.request.Request(
+                  f"{base_url}{path}",
+                  headers={"User-Agent": "NEO-Sentinel-Health-Monitor/1.0"},
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as resp:
+                      elapsed_ms = round((time.monotonic() - start) * 1000)
+                      raw = resp.read().decode("utf-8", errors="replace")
+                      try:
+                          payload = json.loads(raw)
+                      except Exception:
+                          payload = {"raw_non_json": True}
+                      return resp.status, elapsed_ms, payload, None
+              except urllib.error.HTTPError as exc:
+                  elapsed_ms = round((time.monotonic() - start) * 1000)
+                  raw = exc.read().decode("utf-8", errors="replace")
+                  try:
+                      payload = json.loads(raw)
+                  except Exception:
+                      payload = {}
+                  return exc.code, elapsed_ms, payload, f"HTTP {exc.code}"
+              except Exception as exc:
+                  elapsed_ms = round((time.monotonic() - start) * 1000)
+                  return 0, elapsed_ms, {}, type(exc).__name__
+
+          # Bounded cold-start wait for sleeping Space before evaluating endpoints
+          max_cold_start_attempts = 12
+          for attempt in range(1, max_cold_start_attempts + 1):
+              status, latency, payload, err = probe("/health")
+              if status == 200:
+                  break
+              print(f"[Cold-start wait {attempt}/{max_cold_start_attempts}] /health returned status={status} err={err}")
+              if attempt < max_cold_start_attempts:
+                  time.sleep(10)
+
+          health_status, health_ms, health_json, health_err = probe("/health")
+          ready_status, ready_ms, ready_json, ready_err = probe("/ready")
+          deps_status, deps_ms, deps_json, deps_err = probe("/health/dependencies")
+
+          failures = []
+
+          # Evaluate /health
+          if health_status != 200:
+              failures.append(f"/health returned HTTP {health_status} ({health_err or 'unexpected status'})")
+
+          # Evaluate /ready
+          ready_state = str(ready_json.get("status", "unknown")).lower()
+          loaded_model = ready_json.get("loaded_model") or {}
+          deps_from_ready = ready_json.get("dependencies") or {}
+          db_from_ready = deps_from_ready.get("database") or {}
+          model_version = (
+              loaded_model.get("model_version")
+              or ready_json.get("loaded_model_version")
+              or ready_json.get("model_version")
+              or "unknown"
+          )
+          run_id = (
+              loaded_model.get("run_id")
+              or ready_json.get("loaded_run_id")
+              or ready_json.get("run_id")
+              or "unknown"
+          )
+          db_healthy = db_from_ready.get("healthy", ready_json.get("db_healthy"))
+          model_loaded = loaded_model.get("loaded", ready_json.get("model_loaded"))
+
+          if ready_status != 200:
+              failures.append(f"/ready returned HTTP {ready_status} ({ready_err or 'not ready'})")
+          else:
+              if ready_state in ("unhealthy", "unavailable", "degraded", "error", "not_ready"):
+                  failures.append(f"/ready status is '{ready_state}'")
+              if model_loaded is False or (run_id == "unknown" and model_version == "unknown"):
+                  failures.append("/ready did not report a loaded model version or run_id")
+              if db_healthy is False:
+                  failures.append("/ready reported db_healthy=false")
+
+          # Evaluate /health/dependencies
+          deps_state = str(deps_json.get("status", "unknown")).lower()
+          deps_detail = deps_json.get("dependencies") if isinstance(deps_json.get("dependencies"), dict) else {}
+          if deps_status != 200:
+              failures.append(f"/health/dependencies returned HTTP {deps_status} ({deps_err or 'unhealthy'})")
+          else:
+              if deps_state in ("unhealthy", "degraded", "error", "down"):
+                  failures.append(f"/health/dependencies status is '{deps_state}'")
+              for dep_name, dep_val in deps_detail.items():
+                  if isinstance(dep_val, dict):
+                      dep_ok = dep_val.get("healthy")
+                      dep_st = str(dep_val.get("status", "")).lower()
+                      if dep_ok is False or dep_st in ("unhealthy", "degraded", "error", "down"):
+                          failures.append(f"dependency '{dep_name}' unhealthy (healthy={dep_ok}, status={dep_st or 'n/a'})")
+                  elif dep_val is False or str(dep_val).lower() in ("unhealthy", "degraded", "error", "down"):
+                      failures.append(f"dependency '{dep_name}' reported '{dep_val}'")
+
+          overall_label = "HEALTHY" if not failures else "DEGRADED"
+
+          # Write detailed status table to $GITHUB_STEP_SUMMARY
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"### NEO-Sentinel Production Health Monitor — {overall_label}\n\n")
+                  fh.write(f"- **Host:** `{host}`\n")
+                  fh.write(f"- **Checked At:** `{checked_at}`\n")
+                  fh.write(f"- **Loaded Model:** `{model_version}` (run `{run_id}`)\n")
+                  fh.write(f"- **DB Healthy:** `{db_healthy}`\n\n")
+                  fh.write("| Endpoint | HTTP Status | Latency (ms) | Reported State |\n")
+                  fh.write("| --- | ---: | ---: | --- |\n")
+                  fh.write(f"| `/health` | {health_status} | {health_ms} | `{health_json.get('status', health_err or 'n/a')}` |\n")
+                  fh.write(f"| `/ready` | {ready_status} | {ready_ms} | `{ready_state}` |\n")
+                  fh.write(f"| `/health/dependencies` | {deps_status} | {deps_ms} | `{deps_state}` |\n")
+                  if deps_detail:
+                      fh.write("\n#### Dependency Breakdown\n\n")
+                      for k, v in deps_detail.items():
+                          fh.write(f"- **{k}:** `{v}`\n")
+                  if failures:
+                      fh.write("\n#### Detected Issues\n\n")
+                      for item in failures:
+                          fh.write(f"- {item}\n")
+
+          if failures:
+              redacted_summary = "; ".join(failures)
+              print(f"::error::Production health monitor detected degradation on {host}: {redacted_summary}")
+
+              if webhook_url:
+                  alert_payload = json.dumps({
+                      "embeds": [
+                          {
+                              "title": "NEO-Sentinel Health Monitor Alert (DEGRADED)",
+                              "color": 15158332,
+                              "fields": [
+                                  {"name": "Service Host", "value": host, "inline": True},
+                                  {"name": "Checked At", "value": checked_at, "inline": True},
+                                  {"name": "Failed Checks", "value": "\n".join(f"- {f}" for f in failures)[:1000], "inline": False},
+                                  {"name": "Workflow Run", "value": run_url or "GitHub Actions", "inline": False},
+                              ],
+                          }
+                      ]
+                  }).encode("utf-8")
+                  try:
+                      req = urllib.request.Request(
+                          webhook_url,
+                          data=alert_payload,
+                          headers={
+                              "Content-Type": "application/json",
+                              "User-Agent": "NEO-Sentinel-Health-Monitor/1.0",
+                          },
+                          method="POST",
+                      )
+                      with urllib.request.urlopen(req, timeout=10):
+                          print("Sent redacted failure alert to Discord webhook.")
+                  except Exception as exc:
+                      print(f"::warning::Failed to send Discord alert ({type(exc).__name__}).")
+              sys.exit(1)
+
+          print(f"All production health and dependency checks passed for {host} (model={model_version}, run_id={run_id}).")
+          PYEOF

@@ -76,11 +76,23 @@ export const showAuthErrorToast = () => {
 };
 
 export const handleApiError = (error: any) => {
-  const status = error?.response?.status;
-  if (status === 401) {
+  const status = error?.status ?? error?.response?.status;
+  if (error?.name === 'AbortError' || error?.code === 'ETIMEDOUT') {
+    showWarningToast(
+      'Request Timed Out',
+      'The backend may be waking from a cold start. Please retry shortly.'
+    );
+  } else if (status === 401) {
     showErrorToast('Unauthorized', 'Please log in to perform this action.');
+  } else if (status === 403) {
+    showErrorToast('Access Forbidden', 'You do not have permission to perform this action.');
   } else if (status === 429) {
     showErrorToast('Rate Limit Exceeded', 'Too many requests. Please try again later.');
+  } else if (status === 503) {
+    showWarningToast(
+      'Service Degraded / Waking',
+      error?.message || 'Service is temporarily degraded or waking up. Please retry shortly.'
+    );
   } else if (status === 500) {
     showErrorToast('Server Error', 'An unexpected error occurred on the server.');
   } else {

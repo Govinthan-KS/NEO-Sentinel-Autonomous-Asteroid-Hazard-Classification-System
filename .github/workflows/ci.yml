@@ -1,0 +1,113 @@
+# ============================================================
+# ci.yml — NEO-Sentinel Continuous Integration Quality Gates
+# ============================================================
+# Runs backend lint + unit/integration tests and frontend lint,
+# production build, and dependency security checks.
+#
+# NOTE: research/tests/ and frozen JPL datasets are kept separate
+# from CI so production quality gates remain fast and deterministic.
+# ============================================================
+
+name: CI Quality Gates
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+on:
+  push:
+    branches:
+      - main
+      - "phase-*"
+  pull_request:
+    branches:
+      - main
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  backend-quality:
+    name: Backend Lint & Tests (Python 3.12)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache Poetry virtualenv
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/pypoetry
+          key: ${{ runner.os }}-poetry-dev-${{ hashFiles('poetry.lock') }}
+          restore-keys: ${{ runner.os }}-poetry-dev-
+
+      - name: Install Poetry and dev dependencies
+        run: |
+          pip install --quiet "poetry>=1.8.0,<3.0.0"
+          poetry install --no-interaction --no-ansi --with dev
+
+      - name: Lint backend source and tests with Ruff
+        run: poetry run ruff check src tests
+
+      # research/tests/ is intentionally excluded from CI because it targets
+      # frozen JPL research datasets outside the production runtime package.
+      - name: Run production test suite with Pytest
+        run: poetry run pytest tests/ -v
+
+  frontend-quality:
+    name: Frontend Lint, Build & Security Audit
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run frontend linter
+        run: npm run lint
+
+      - name: Build frontend bundle
+        run: npm run build
+
+      - name: Verify vulnerable xlsx package is absent
+        run: |
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const allDeps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
+            if (Object.prototype.hasOwnProperty.call(allDeps, "xlsx")) {
+              console.error("Security gate failed: vulnerable package xlsx found in package.json");
+              process.exit(1);
+            }
+            if (fs.existsSync("package-lock.json")) {
+              const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+              const packages = lock.packages || {};
+              if (Object.prototype.hasOwnProperty.call(packages, "node_modules/xlsx")) {
+                console.error("Security gate failed: node_modules/xlsx found in package-lock.json");
+                process.exit(1);
+              }
+            }
+            console.log("Verified: xlsx is not present in frontend manifests.");
+          '
+
+      - name: Run production dependency vulnerability audit
+        run: npm audit --omit=dev --audit-level=high

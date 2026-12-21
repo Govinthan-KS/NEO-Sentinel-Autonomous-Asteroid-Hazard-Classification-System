@@ -4,7 +4,7 @@
 # Triggers:
 #   - push to main         → automatic deployment on every merge to production
 #   - workflow_dispatch    → manual redeploy from GitHub Actions UI
-#   - workflow_call        → called by retrain.yml on successful champion promotion (Phase 9)
+#   - workflow_call        → called by retrain.yml on successful champion promotion
 #
 # Secrets required (GitHub Secrets):
 #   - HUGGINGFACE_TOKEN    → HuggingFace API token with write access to the target Space
@@ -12,10 +12,11 @@
 # Repository variables required (GitHub Actions → Variables):
 #   - HF_USERNAME         → your HuggingFace username (e.g. KSG20)
 #   - HF_SPACE_ID         → HuggingFace Space in "owner/space-name" format
+#   - HF_SPACE_HOST       → Public Space hostname (e.g. owner-space-name.hf.space)
 #
 # Runtime secrets (set in HF Spaces UI → Settings → Repository Secrets — NOT here):
 #   - NASA_API_KEY, DAGSHUB_TOKEN, MLFLOW_TRACKING_URI,
-#     DAGSHUB_REPO_OWNER, DAGSHUB_REPO_NAME
+#     DAGSHUB_REPO_OWNER, DAGSHUB_REPO_NAME, DATABASE_URL, SUPABASE_URL
 # ============================================================
 
 name: Deploy to HuggingFace Spaces
@@ -36,6 +37,10 @@ on:
   workflow_call:
     # Called by retrain.yml when a new @champion is promoted — triggers redeploy to HuggingFace Spaces
 
+concurrency:
+  group: deploy-hf-spaces
+  cancel-in-progress: false
+
 # contents: write   → required for git push to HuggingFace remote
 # actions: read     → allows workflow_call from retrain.yml
 permissions:
@@ -43,8 +48,14 @@ permissions:
   actions: read
 
 jobs:
+  verify:
+    name: Run CI Quality Gates
+    uses: ./.github/workflows/ci.yml
+    secrets: inherit
+
   deploy-to-hf-spaces:
     name: Push repository to HuggingFace Spaces
+    needs: verify
     runs-on: ubuntu-latest
 
     steps:
@@ -53,7 +64,6 @@ jobs:
         with:
           fetch-depth: 0   # full history required for a clean force-push
           lfs: true        # fetch any Git LFS objects (DVC metadata, binary assets)
-
 
       - name: Configure global URL rewrite for HuggingFace auth
         run: |
@@ -85,3 +95,108 @@ jobs:
           echo "=================================================="
           echo "HuggingFace Spaces will now rebuild the Docker image automatically."
           echo "Monitor build progress at the URL above."
+
+  post-deploy-verify:
+    name: Post-Deploy Health & Readiness Verification
+    needs: deploy-to-hf-spaces
+    runs-on: ubuntu-latest
+
+    env:
+      HF_SPACE_HOST: ${{ vars.HF_SPACE_HOST }}
+
+    steps:
+      - name: Verify live Space /health and /ready endpoints
+        run: |
+          if [ -z "${HF_SPACE_HOST}" ]; then
+            echo "::warning::Repository variable HF_SPACE_HOST is not set. Skipping post-deploy live verification."
+            exit 0
+          fi
+
+          python3 - <<'PYEOF'
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          raw_host = os.environ["HF_SPACE_HOST"].strip()
+          host = raw_host.removeprefix("https://").removeprefix("http://").rstrip("/")
+          base_url = f"https://{host}"
+
+          # Initial grace period for HuggingFace Spaces to trigger container rebuild/restart
+          time.sleep(15)
+
+          max_attempts = 18
+          interval_seconds = 10
+          last_error = "unknown"
+
+          def fetch_json(path: str):
+              req = urllib.request.Request(
+                  f"{base_url}{path}",
+                  headers={"User-Agent": "NEO-Sentinel-Deploy-Verifier/1.0"},
+              )
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  body = resp.read().decode("utf-8", errors="replace")
+                  return resp.status, json.loads(body)
+
+          for attempt in range(1, max_attempts + 1):
+              try:
+                  health_status, health_data = fetch_json("/health")
+                  ready_status, ready_data = fetch_json("/ready")
+
+                  if health_status == 200 and ready_status == 200:
+                      ready_state = str(ready_data.get("status", "ok")).lower()
+                      loaded_model = ready_data.get("loaded_model") or {}
+                      db_dep = (ready_data.get("dependencies") or {}).get("database") or {}
+                      db_healthy = db_dep.get("healthy", ready_data.get("db_healthy"))
+                      model_loaded = loaded_model.get("loaded", ready_data.get("model_loaded"))
+                      model_version = (
+                          loaded_model.get("model_version")
+                          or ready_data.get("loaded_model_version")
+                          or ready_data.get("model_version")
+                          or "unknown"
+                      )
+                      run_id = (
+                          loaded_model.get("run_id")
+                          or ready_data.get("loaded_run_id")
+                          or ready_data.get("run_id")
+                          or "unknown"
+                      )
+
+                      if ready_state in ("unhealthy", "unavailable", "degraded", "error", "not_ready") or model_loaded is False or db_healthy is False:
+                          last_error = (
+                              f"/ready reported degraded state: status={ready_state}, "
+                              f"db_healthy={db_healthy}, model_version={model_version}, run_id={run_id}"
+                          )
+                      else:
+                          print(f"[Attempt {attempt}/{max_attempts}] /health HTTP {health_status}: {health_data}")
+                          print(f"[Attempt {attempt}/{max_attempts}] /ready HTTP {ready_status}")
+                          print(f"Loaded Model Version : {model_version}")
+                          print(f"Loaded Run ID        : {run_id}")
+                          print(f"DB Healthy           : {db_healthy}")
+                          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+                          if summary_path:
+                              with open(summary_path, "a", encoding="utf-8") as fh:
+                                  fh.write("### Post-Deploy Verification Passed\n\n")
+                                  fh.write(f"- **Host**: `{host}`\n")
+                                  fh.write(f"- **Health Status**: `{health_status}`\n")
+                                  fh.write(f"- **Ready Status**: `{ready_status}` (`{ready_state}`)\n")
+                                  fh.write(f"- **Loaded Model Version**: `{model_version}`\n")
+                                  fh.write(f"- **Loaded Run ID**: `{run_id}`\n")
+                                  fh.write(f"- **DB Healthy**: `{db_healthy}`\n")
+                          sys.exit(0)
+                  else:
+                      last_error = f"Unexpected HTTP status: /health={health_status}, /ready={ready_status}"
+              except urllib.error.HTTPError as exc:
+                  last_error = f"HTTPError {exc.code} during readiness poll"
+              except Exception as exc:
+                  last_error = f"{type(exc).__name__} during readiness poll"
+
+              print(f"[Attempt {attempt}/{max_attempts}] Waiting for Space readiness ({last_error})...")
+              if attempt < max_attempts:
+                  time.sleep(interval_seconds)
+
+          print(f"::error::Post-deploy verification failed after {max_attempts} attempts: {last_error}")
+          sys.exit(1)
+          PYEOF

@@ -621,7 +621,7 @@ def run_training_pipeline() -> None:
         parent_run_name = f"NEO-Sentinel-Training-{today_str}"
         logger.info(f"Opening parent MLflow run: '{parent_run_name}'")
 
-        with mlflow.start_run(run_name=parent_run_name) as parent_run:
+        with mlflow.start_run(run_name=parent_run_name):
             mlflow.set_tag("run_type", "parent")
             mlflow.set_tag("run_environment", "github-actions" if os.getenv("GITHUB_ACTIONS") == "true" else "local")
             mlflow.set_tag("models_benchmarked", str(len(model_yaml_files)))

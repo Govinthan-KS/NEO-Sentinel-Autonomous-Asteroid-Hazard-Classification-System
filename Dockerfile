@@ -51,15 +51,22 @@ COPY src/ ./src/
 COPY configs/ ./configs/
 
 # ---------------------------------------------------------------------------
-# Layer 4: Entrypoint script
-# Performs secret validation before handing off to Uvicorn + Streamlit
+# Layer 4: Entrypoint script & non-root user hardening
+# Performs environment validation before handing off to Uvicorn
 # ---------------------------------------------------------------------------
 COPY docker/entrypoint.sh ./entrypoint.sh
-RUN chmod +x ./entrypoint.sh
+RUN chmod +x ./entrypoint.sh \
+    && adduser --disabled-password --gecos "" appuser \
+    && chown -R appuser:appuser /app
+
+USER appuser
 
 # ---------------------------------------------------------------------------
-# Runtime
+# Runtime & Healthcheck
 # ---------------------------------------------------------------------------
 EXPOSE 7860
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD curl -fsS http://localhost:7860/health || exit 1
 
 ENTRYPOINT ["./entrypoint.sh"]
