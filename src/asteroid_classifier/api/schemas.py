@@ -11,7 +11,7 @@ class AsteroidFeatures(BaseModel):
     estimated_diameter_min_km: float = Field(..., gt=0, le=1000, description="Minimum estimated diameter in km")
     estimated_diameter_max_km: float = Field(..., gt=0, le=1000, description="Maximum estimated diameter in km")
     relative_velocity_kmph: float = Field(..., ge=0, le=300000, description="Speed relative to Earth in km/h")
-    miss_distance_km: float = Field(..., ge=0, description="Closest approach distance in km")
+    miss_distance_km: float = Field(..., ge=0, allow_inf_nan=False, description="Closest approach distance in km")
     orbiting_body: Literal["Earth"] = Field(default="Earth", description="Body it orbits (must be Earth)")
 
     @model_validator(mode="after")
@@ -73,6 +73,7 @@ class DependencyStatus(BaseModel):
 
 
 class ReadinessResponse(BaseModel):
+    source_sha: str | None = None
     status: Literal["ready", "degraded", "unavailable"]
     service: str = "NEO-Sentinel"
     uptime_seconds: float
@@ -158,6 +159,13 @@ class ContactRequest(BaseModel):
         if not cleaned:
             raise ValueError("Field cannot be blank")
         return cleaned
+
+    @field_validator("subject", mode="before")
+    @classmethod
+    def reject_subject_controls(cls, value):
+        if isinstance(value, str) and any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("Subject must be a single line without control characters")
+        return value
 
     @field_validator("email")
     @classmethod

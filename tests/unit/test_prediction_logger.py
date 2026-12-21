@@ -1,4 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import MagicMock
+
 import psycopg2
 import pytest
 
@@ -7,89 +10,94 @@ from asteroid_classifier.data import prediction_logger as pl
 
 
 @pytest.fixture(autouse=True)
-def reset_logger_state():
+def reset_pool():
     pl.close_db_pool()
-    pl._db_url = None
-    pl._db_last_error_type = None
-    pl._has_user_id_column = None
-    pl._last_init_attempt_ts = 0.0
     yield
     pl.close_db_pool()
-    pl._db_url = None
 
 
-def test_parse_database_url_percent_encoded_port_6543():
-    cfg = pl.parse_database_url(
-        "postgresql://postgres.proj:p%3Fss%25w0rd@aws-1-ap.pooler.supabase.com:6543/postgres?sslmode=require"
+def test_percent_encoded_single_decode_and_certificate_verification():
+    config = pl.parse_database_url(
+        "postgresql://neo.proj:p%3Fss%2525%40%2B@pooler.supabase.com:6543/db%2Bname"
+        "?sslmode=verify-full&sslrootcert=%2Fapp%2Fca.pem"
     )
-    assert cfg["host"] == "aws-1-ap.pooler.supabase.com"
-    assert cfg["port"] == 6543
-    assert cfg["password"] == "p?ss%w0rd"
-    assert cfg["dbname"] == "postgres"
-    assert cfg["sslmode"] == "require"
-    assert cfg["connect_timeout"] == 5
-    assert cfg["keepalives"] == 1
+    assert (config["host"], config["port"], config["user"]) == ("pooler.supabase.com", 6543, "neo.proj")
+    assert config["password"] == "p?ss%25@+"
+    assert config["dbname"] == "db+name"
+    assert config["sslmode"] == "verify-full"
+    assert config["sslrootcert"] == "/app/ca.pem"
 
 
-def test_parse_database_url_legacy_unescaped_qmark_fallback():
-    cfg = pl.parse_database_url(
-        "postgresql://user:raw?pass%here@aws-1-ap.pooler.supabase.com:6543/postgres"
-    )
-    assert cfg["host"] == "aws-1-ap.pooler.supabase.com"
-    assert cfg["port"] == 6543
-    assert cfg["password"] == "raw?pass%here"
-    assert cfg["dbname"] == "postgres"
-    assert cfg["sslmode"] == "require"
+@pytest.mark.parametrize("dsn", [
+    "postgresql://u:raw?pass%here@pooler.supabase.com:6543/postgres",
+    "postgresql://u:pw@pooler.supabase.com:6543/postgres?sslmode=require",
+    "postgresql://u:pw@pooler.supabase.com:6543/postgres?sslmode=disable",
+])
+def test_reject_unencoded_and_unverified_remote_dsn(dsn):
+    with pytest.raises(ValueError):
+        pl.parse_database_url(dsn)
 
 
-def test_get_db_connection_evicts_dead_socket_and_recovers(monkeypatch):
-    dead_conn = MagicMock()
-    dead_cursor = MagicMock()
-    dead_cursor.execute.side_effect = psycopg2.OperationalError("server closed connection")
-    dead_conn.cursor.return_value.__enter__.return_value = dead_cursor
+def test_stale_socket_evicted_before_query(monkeypatch):
+    dead, good = MagicMock(), MagicMock(closed=0)
+    dead.cursor.return_value.__enter__.return_value.execute.side_effect = psycopg2.OperationalError()
+    connect = MagicMock(side_effect=[dead, good])
+    monkeypatch.setattr(pl.psycopg2, "connect", connect)
+    active = pl._ConnectionPool({})
+    with active.connection() as conn:
+        assert conn is good
+    with active.connection() as conn:
+        assert conn is good
+    assert connect.call_count == 2
+    dead.close.assert_called_once()
+    assert good.commit.call_count == 2
 
-    good_conn = MagicMock()
-    good_cursor = MagicMock()
-    good_cursor.fetchone.return_value = (1,)
-    good_conn.cursor.return_value.__enter__.return_value = good_cursor
 
-    fake_pool = MagicMock()
-    fake_pool.getconn.side_effect = [dead_conn, good_conn]
-    pl._db_pool = fake_pool
-    pl._db_url = "postgresql://u:p@localhost:6543/postgres"
+def test_pool_checkout_never_waits_for_inflight_connect(monkeypatch):
+    started, ready = Event(), Event()
 
-    with pl.get_db_connection() as conn:
-        assert conn is good_conn
+    def connect():
+        started.set()
+        assert ready.wait(3)
+        return MagicMock(closed=0)
 
-    fake_pool.putconn.assert_any_call(dead_conn, close=True)
-    fake_pool.putconn.assert_any_call(good_conn, close=False)
+    monkeypatch.setattr(pl.psycopg2, "connect", connect)
+    pool = pl._ConnectionPool({}, capacity=1)
+
+    def checkout():
+        with pool.connection():
+            pass
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        waiter = executor.submit(checkout)
+        try:
+            assert started.wait(2)
+            with pytest.raises(DatabaseTelemetryError, match="exhausted"):
+                checkout()
+        finally:
+            ready.set()
+        waiter.result(timeout=3)
+    checkout()
+
+
+def test_transaction_rollback_and_no_commit_replay(monkeypatch):
+    conn = MagicMock(closed=0)
+    connect = MagicMock(return_value=conn)
+    monkeypatch.setattr(pl.psycopg2, "connect", connect)
+    active = pl._ConnectionPool({})
+    with pytest.raises(DatabaseTelemetryError, match="UndefinedColumn"):
+        with active.connection():
+            raise psycopg2.errors.UndefinedColumn()
+    conn.rollback.assert_called_once()
+    conn.commit.side_effect = psycopg2.OperationalError()
+    with pytest.raises(DatabaseTelemetryError, match="OperationalError"):
+        with active.connection():
+            pass
+    conn.close.assert_called_once()
+    connect.assert_called_once()
 
 
 def test_get_db_connection_raises_when_unconfigured():
     with pytest.raises(DatabaseTelemetryError):
         with pl.get_db_connection():
             pass
-
-
-def test_log_prediction_uses_user_id_when_column_present():
-    fake_pool = MagicMock()
-    conn = MagicMock()
-    cur = MagicMock()
-    conn.cursor.return_value.__enter__.return_value = cur
-    fake_pool.getconn.return_value = conn
-
-    pl._db_pool = fake_pool
-    pl._db_url = "postgresql://u:p@localhost:6543/postgres"
-    pl._has_user_id_column = True
-
-    res = MagicMock(is_hazardous=False, confidence=0.88, is_anomaly=False, anomaly_score=0.04)
-    ok = pl.log_prediction(
-        {"absolute_magnitude_h": 24.0, "orbiting_body": "Earth"},
-        res,
-        "run_abc",
-        user_id="user-uuid-1",
-    )
-    assert ok is True
-    executed_sql = " ".join(str(call.args[0]) for call in cur.execute.call_args_list)
-    assert "INSERT INTO predictions" in executed_sql
-    assert "user_id" in executed_sql

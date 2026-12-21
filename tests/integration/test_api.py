@@ -89,6 +89,7 @@ def reset_globals():
     CONTACT_RATE_LIMIT_STATE.clear()
     _mlflow_cache.clear()
     app.dependency_overrides.clear()
+    app.state.release = None
     app.state.start_time = 0.0
     yield
     app.dependency_overrides.clear()
@@ -215,7 +216,7 @@ def test_cross_user_isolation_and_legacy_row_protection():
                     )
                     for r in matched
                 ]
-            elif "FROM predictions" in s and "COUNT(*)" in s:
+            elif "FROM public.predictions" in s and "COUNT(*)" in s:
                 cur.fetchone.return_value = (len(db.rows), 2, 1, len(db.rows), "run_v18")
 
         cur.execute.side_effect = exec_sql
@@ -224,7 +225,7 @@ def test_cross_user_isolation_and_legacy_row_protection():
 
     with patch("asteroid_classifier.api.dashboard_routes.get_db_connection", fake_conn), patch(
         "asteroid_classifier.api.dashboard_routes.is_user_id_column_present",
-        side_effect=lambda: db.has_user_id,
+        side_effect=lambda conn: db.has_user_id,
     ):
         # User A sees ONLY User A's row (never User B's or legacy NULL row)
         app.dependency_overrides[get_current_user] = lambda: {"user_id": "user-a"}
@@ -266,7 +267,7 @@ def test_consolidated_predict_and_explain_single_inference_plus_concurrency():
     pred.output_space = "log_odds"
     import threading
 
-    pred._explainer_lock = threading.Lock()
+    pred._inference_lock = threading.Lock()
 
     pre = MagicMock()
     pre.transform.return_value = np.array([[-1.5, -0.4, -0.3, 0.2, 0.1, 1.0]])

@@ -13,7 +13,7 @@ LOGS_DIR = Path(__file__).resolve().parents[3] / "logs"
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
 # Add stdout handler
-logger.add(sys.stdout, format=LOG_FORMAT, level="INFO")
+logger.add(sys.stdout, format=LOG_FORMAT, level="INFO", diagnose=False)
 
 # Add file handler with rotation — primary structured log for the pipeline
 logger.add(
@@ -23,6 +23,7 @@ logger.add(
     rotation="50 MB",
     retention="10 days",
     enqueue=True,
+    diagnose=False,
 )
 
 

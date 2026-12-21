@@ -1,8 +1,9 @@
-import hashlib
 import os
 import threading
 import time
 from typing import Dict, List
+from urllib.parse import urlsplit
+from uuid import UUID
 
 import jwt
 from dotenv import load_dotenv
@@ -16,71 +17,83 @@ logger = get_logger()
 
 # Setup Supabase JWKS client
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
-if not SUPABASE_URL:
-    logger.warning("SUPABASE_URL is not set. JWT verification will fail.")
-
-JWKS_URL = f"{SUPABASE_URL}/auth/v1/.well-known/jwks.json"
-jwks_client = jwt.PyJWKClient(JWKS_URL)
+_issuer = urlsplit(SUPABASE_URL)
+jwks_client = None
+if _issuer.scheme == "https" and _issuer.hostname and not (_issuer.username or _issuer.query or _issuer.fragment):
+    jwks_client = jwt.PyJWKClient(
+        f"{SUPABASE_URL}/auth/v1/.well-known/jwks.json", cache_jwk_set=False, timeout=3
+    )
+else:
+    logger.warning("A valid HTTPS SUPABASE_URL is required for JWT verification.")
+_jwks_refresh_lock = threading.Lock()
+_cached_signing_keys: tuple[float, dict[str, jwt.PyJWK]] = (0.0, {})
+_next_jwks_lookup = 0.0
 
 # Strictly asymmetric algorithms for JWKS verification — HS256 intentionally excluded.
 ALLOWED_JWT_ALGORITHMS = ["ES256", "ES384", "RS256", "PS256"]
 
-security = HTTPBearer()
-security_optional = HTTPBearer(auto_error=False)
-
-
-def hash_identifier(value: str | None) -> str:
-    """One-way truncated SHA-256 hash for privacy-safe structured logging."""
-    if not value:
-        return "anonymous"
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+security = HTTPBearer(auto_error=False)
 
 
 def get_client_ip(request: Request) -> str:
-    """
-    Resolve client IP safely. Never blindly trusts X-Forwarded-For unless
-    TRUST_PROXY_HEADERS=true is explicitly enabled, and selects the rightmost
-    untrusted hop based on TRUSTED_PROXY_COUNT to resist header spoofing.
-    """
-    direct_ip = request.client.host if request.client and request.client.host else "unknown"
-    if os.getenv("TRUST_PROXY_HEADERS", "false").lower() != "true":
-        return direct_ip
+    return request.client.host if request.client else "unknown"
 
-    xff = request.headers.get("x-forwarded-for", "")
-    if not xff:
-        return direct_ip
 
-    hops = [part.strip() for part in xff.split(",") if part.strip()]
-    if not hops:
-        return direct_ip
-
+def _signing_key(kid: str) -> jwt.PyJWK:
+    """Throttle network refreshes, including on unknown key IDs and upstream failures."""
+    global _cached_signing_keys, _next_jwks_lookup
+    expires_at, keys = _cached_signing_keys
+    if time.monotonic() < expires_at and kid in keys:
+        return keys[kid]
+    if jwks_client is None or not _jwks_refresh_lock.acquire(blocking=False):
+        raise jwt.InvalidTokenError("Signing keys unavailable")
     try:
-        trusted_count = max(1, int(os.getenv("TRUSTED_PROXY_COUNT", "1")))
-    except ValueError:
-        trusted_count = 1
-
-    # With N trusted proxies appending left-to-right, client IP is N hops from the right.
-    idx = max(0, len(hops) - trusted_count)
-    return hops[idx]
+        expires_at, keys = _cached_signing_keys
+        if time.monotonic() < expires_at and kid in keys:
+            return keys[kid]
+        if time.monotonic() < _next_jwks_lookup:
+            raise jwt.InvalidTokenError("Signing key unavailable")
+        _next_jwks_lookup = time.monotonic() + 5
+        signing_keys = jwks_client.get_signing_keys()
+        keys = {key.key_id: key for key in signing_keys if key.algorithm_name in ALLOWED_JWT_ALGORITHMS}
+        _cached_signing_keys = (time.monotonic() + 300, keys)
+        if kid not in keys:
+            raise jwt.InvalidTokenError("Unknown signing key")
+        return keys[kid]
+    finally:
+        _jwks_refresh_lock.release()
 
 
 def _decode_token(token: str) -> dict:
-    signing_key = jwks_client.get_signing_key_from_jwt(token)
+    if not SUPABASE_URL or len(token) > 8192:
+        raise jwt.InvalidTokenError("Authentication is unavailable")
+    header = jwt.get_unverified_header(token)
+    algorithm, kid = header.get("alg"), header.get("kid")
+    if algorithm not in ALLOWED_JWT_ALGORITHMS or not isinstance(kid, str) or not 1 <= len(kid) <= 128:
+        raise jwt.InvalidTokenError("Unsupported token header")
+    signing_key = _signing_key(kid)
+    if signing_key.algorithm_name != algorithm:
+        raise jwt.InvalidTokenError("Signing algorithm mismatch")
     payload = jwt.decode(
         token,
         signing_key.key,
-        algorithms=ALLOWED_JWT_ALGORITHMS,
+        algorithms=[algorithm],
         audience="authenticated",
         issuer=f"{SUPABASE_URL}/auth/v1",
+        options={"require": ["exp", "sub", "aud", "iss", "role"]},
     )
+    user_id = UUID(payload["sub"])
+    if not user_id.int or payload["role"] != "authenticated":
+        raise jwt.InvalidTokenError("Invalid authenticated user")
     return {
-        "user_id": payload.get("sub"),
-        "email": payload.get("email"),
-        "role": payload.get("role"),
+        "user_id": str(user_id),
+        "role": payload["role"],
     }
 
 
-def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)) -> dict:
+def get_current_user(credentials: HTTPAuthorizationCredentials | None = Depends(security)) -> dict:
+    if credentials is None:
+        raise HTTPException(status_code=401, detail="Authentication required.", headers={"WWW-Authenticate": "Bearer"})
     token = credentials.credentials
     try:
         return _decode_token(token)
@@ -115,7 +128,7 @@ def rate_limit_predict(current_user: dict = Depends(get_current_user)):
             detail="User ID not found in token.",
         )
 
-    now = time.time()
+    now = time.monotonic()
     with _rate_limit_lock:
         for uid in list(RATE_LIMIT_STATE.keys()):
             valid = [t for t in RATE_LIMIT_STATE[uid] if now - t < RATE_LIMIT_WINDOW]
@@ -126,7 +139,6 @@ def rate_limit_predict(current_user: dict = Depends(get_current_user)):
 
         user_timestamps = RATE_LIMIT_STATE.get(user_id, [])
         if len(user_timestamps) >= MAX_REQUESTS_PER_WINDOW:
-            logger.warning(f"Rate limit exceeded for user ref {hash_identifier(user_id)}")
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail=f"Rate limit exceeded. Maximum {MAX_REQUESTS_PER_WINDOW} predictions per minute allowed.",
@@ -139,7 +151,7 @@ def rate_limit_predict(current_user: dict = Depends(get_current_user)):
 
 
 def get_optional_user(
-    credentials: HTTPAuthorizationCredentials | None = Depends(security_optional),
+    credentials: HTTPAuthorizationCredentials | None = Depends(security),
 ) -> dict | None:
     if not credentials:
         return None
@@ -162,7 +174,7 @@ def rate_limit_contact(request: Request, current_user: dict | None = Depends(get
         else f"ip:{get_client_ip(request)}"
     )
 
-    now = time.time()
+    now = time.monotonic()
     with _contact_limit_lock:
         for cid in list(CONTACT_RATE_LIMIT_STATE.keys()):
             valid = [t for t in CONTACT_RATE_LIMIT_STATE[cid] if now - t < CONTACT_RATE_LIMIT_WINDOW]
@@ -173,7 +185,6 @@ def rate_limit_contact(request: Request, current_user: dict | None = Depends(get
 
         user_timestamps = CONTACT_RATE_LIMIT_STATE.get(client_id, [])
         if len(user_timestamps) >= CONTACT_MAX_REQUESTS:
-            logger.warning(f"Contact rate limit exceeded for ref {hash_identifier(client_id)}")
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail=f"Rate limit exceeded. Maximum {CONTACT_MAX_REQUESTS} contact messages per 24 hours allowed.",

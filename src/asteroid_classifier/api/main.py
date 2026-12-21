@@ -1,24 +1,21 @@
+import asyncio
 import datetime
+import json
 import os
+import re
+import sys
+import time
+import uuid
+from contextlib import asynccontextmanager, suppress
+from pathlib import Path
 
-# ── Headless auth kill-switch — must be set BEFORE any DagsHub/MLflow import ──
-os.environ["DAGSHUB_NON_INTERACTIVE"] = "1"
-_hf_token = os.environ.get("DAGSHUB_TOKEN", "")
-if _hf_token:
-    os.environ["DAGSHUB_USER_TOKEN"] = _hf_token
+import mlflow
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, RedirectResponse
 
-import sys  # noqa: E402
-import time  # noqa: E402
-import uuid  # noqa: E402
-from contextlib import asynccontextmanager  # noqa: E402
-
-import dagshub  # noqa: E402
-import mlflow  # noqa: E402
-from fastapi import FastAPI, Request  # noqa: E402
-from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
-from fastapi.responses import JSONResponse, RedirectResponse  # noqa: E402
-
-# ── FIX FOR MULTIPART NAMESPACE COLLISION ──
+# Retain support for installations with both multipart namespaces.
 try:
     import python_multipart.multipart
 
@@ -26,10 +23,7 @@ try:
 except ImportError:
     pass
 
-from asteroid_classifier.api.dashboard_routes import (  # noqa: E402
-    _mlflow_cache,
-    router as dashboard_router,
-)
+from asteroid_classifier.api.dashboard_routes import _mlflow_cache, router as dashboard_router  # noqa: E402
 from asteroid_classifier.api.routes import router  # noqa: E402
 from asteroid_classifier.api.schemas import (  # noqa: E402
     DependencyHealthResponse,
@@ -44,173 +38,142 @@ from asteroid_classifier.core.exceptions import (  # noqa: E402
     ModelNotLoadedError,
 )
 from asteroid_classifier.core.logging import get_logger  # noqa: E402
-from asteroid_classifier.data.prediction_logger import (  # noqa: E402
-    check_db_health,
-    close_db_pool,
-    init_db_pool,
-)
+from asteroid_classifier.data.prediction_logger import check_db_health, close_db_pool, init_db_pool  # noqa: E402
 from asteroid_classifier.models.predictor import AsteroidPredictor  # noqa: E402
 
 logger = get_logger()
+RETRY_MODEL_SECONDS = 15
+RELEASE_FILE = Path(__file__).resolve().parents[3] / "docker" / "release.json"
 
 
 def get_allowed_cors_origins() -> list[str]:
-    """Parse explicit CORS allowlist from environment (never defaults to '*')."""
     raw = os.getenv("CORS_ALLOWED_ORIGINS", "")
-    origins = [o.strip().rstrip("/") for o in raw.split(",") if o.strip() and o.strip() != "*"]
-    if not origins:
-        origins = [
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-            "http://localhost:3000",
-        ]
-    return origins
+    origins = [part.strip().rstrip("/") for part in raw.split(",")]
+    origins = [origin for origin in origins if origin and "*" not in origin]
+    return origins or ["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:3000"]
 
 
-def _bootstrap_dagshub() -> None:
-    """Forces headless DagsHub/MLflow authentication from environment variables."""
-    os.environ["DAGSHUB_NON_INTERACTIVE"] = "1"
-
-    token = os.getenv("DAGSHUB_TOKEN")
-    repo_owner = os.getenv("DAGSHUB_REPO_OWNER")
-    repo_name = os.getenv("DAGSHUB_REPO_NAME")
-
-    missing = [
-        name
-        for name, val in {
-            "DAGSHUB_TOKEN": token,
-            "DAGSHUB_REPO_OWNER": repo_owner,
-            "DAGSHUB_REPO_NAME": repo_name,
-        }.items()
-        if not val
-    ]
-    if missing:
-        raise RuntimeError(
-            f"[NEO-Sentinel] Missing required environment variables for headless auth: {', '.join(missing)}."
-        )
-
-    os.environ["DAGSHUB_USER_TOKEN"] = str(token)
-    dagshub.init(
-        repo_owner=str(repo_owner),
-        repo_name=str(repo_name),
-        mlflow=True,
-    )
-    logger.info("[NEO-Sentinel] DagsHub headless auth initialised successfully.")
-
+def _configure_mlflow() -> None:
     tracking_uri = os.getenv("MLFLOW_TRACKING_URI")
-    if tracking_uri:
-        mlflow.set_tracking_uri(tracking_uri)
-        logger.info("[NEO-Sentinel] MLflow tracking URI configured.")
+    if not tracking_uri:
+        raise RuntimeError("MLflow tracking URI is missing")
+    owner = os.getenv("DAGSHUB_REPO_OWNER")
+    token = os.getenv("DAGSHUB_TOKEN")
+    if owner and token:
+        os.environ["MLFLOW_TRACKING_USERNAME"] = owner
+        os.environ["MLFLOW_TRACKING_PASSWORD"] = token
+    os.environ.setdefault("MLFLOW_HTTP_REQUEST_TIMEOUT", "8")
+    os.environ.setdefault("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
+    os.environ.setdefault("MLFLOW_ARTIFACT_UPLOAD_DOWNLOAD_TIMEOUT", "30")
+    mlflow.set_tracking_uri(tracking_uri)
 
 
 def _check_mlflow_health() -> DependencyStatus:
-    t0 = time.monotonic()
-    fresh, _ = _mlflow_cache.get("mlflow_probe")
-    if fresh:
-        return DependencyStatus(healthy=True, configured=bool(os.getenv("MLFLOW_TRACKING_URI")), latency_ms=0.0)
-    uri = os.getenv("MLFLOW_TRACKING_URI", "")
-    if not uri:
+    if not os.getenv("MLFLOW_TRACKING_URI"):
         return DependencyStatus(healthy=False, configured=False, error_type="MissingTrackingUri")
     try:
-        client = mlflow.MlflowClient()
-        client.get_model_version_by_alias("asteroid-hazard-classifier", "champion")
-        latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
-        _mlflow_cache.set("mlflow_probe", True)
-        return DependencyStatus(healthy=True, configured=True, latency_ms=latency_ms)
-    except Exception as exc:
-        return DependencyStatus(healthy=False, configured=True, error_type=type(exc).__name__)
+        _, stale = _mlflow_cache.fetch(
+            "mlflow_probe",
+            lambda: mlflow.MlflowClient().get_model_version_by_alias("asteroid-hazard-classifier", "champion"),
+        )
+        return DependencyStatus(healthy=not stale, configured=True, error_type="StaleProbe" if stale else None)
+    except RuntimeError:
+        return DependencyStatus(healthy=False, configured=True, error_type="RegistryUnavailable")
+
+
+def _load_predictor() -> tuple[AsteroidPredictor, str | None]:
+    _configure_mlflow()
+    release = json.loads(RELEASE_FILE.read_text(encoding="utf-8")) if RELEASE_FILE.exists() else {}
+    if release:
+        source_sha, version, run_id = (release[key] for key in ("source_sha", "model_version", "run_id"))
+        if not (re.fullmatch(r"[0-9a-f]{40}", source_sha) and re.fullmatch(r"[1-9]\d*", version)
+                and re.fullmatch(r"[0-9a-f]{32}", run_id)):
+            raise ModelNotLoadedError("Invalid build release metadata")
+        predictor = AsteroidPredictor(f"models:/asteroid-hazard-classifier/{version}")
+        if (predictor.model_version, predictor.run_id) != (version, run_id):
+            raise ModelNotLoadedError("Loaded model identity differs from build metadata")
+        return predictor, source_sha
+    uri = get_config().get("api", {}).get("model", {}).get(
+        "registry_uri", "models:/asteroid-hazard-classifier@champion"
+    )
+    return AsteroidPredictor(model_uri=uri), None
+
+
+async def _load_until_ready(app: FastAPI) -> None:
+    while True:
+        try:
+            predictor, source_sha = await asyncio.to_thread(_load_predictor)
+        except Exception as exc:
+            logger.warning(f"Model load failed ({type(exc).__name__}); retrying in {RETRY_MODEL_SECONDS}s")
+            await asyncio.sleep(RETRY_MODEL_SECONDS)
+        else:
+            app.state.release = (predictor, source_sha)
+            app.state.predictor = predictor
+            logger.info("Model initialized")
+            return
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("[NEO-Sentinel] Initializing API Lifespan...")
     app.state.start_time = time.monotonic()
     app.state.predictor = None
-    app.state.model_load_error = None
-
+    app.state.release = None
+    _mlflow_cache.clear()
+    init_db_pool(os.getenv("DATABASE_URL"))
+    loader = asyncio.create_task(_load_until_ready(app))
     try:
-        _bootstrap_dagshub()
-        cfg = get_config()
-        model_uri = cfg.get("api", {}).get("model", {}).get(
-            "registry_uri", "models:/asteroid-hazard-classifier@champion"
-        )
-        logger.info(f"[NEO-Sentinel] Loading model from registry: {model_uri}")
-        app.state.predictor = AsteroidPredictor(model_uri=model_uri)
-        logger.info("[NEO-Sentinel] Champion model loaded and ready to accept traffic.")
-    except Exception as exc:
-        app.state.model_load_error = type(exc).__name__
-        logger.critical(
-            f"[NEO-Sentinel] Failed to load model at startup ({type(exc).__name__}). "
-            "Container staying up in degraded state so /ready can report unavailability."
-        )
-
-    db_url = os.getenv("DATABASE_URL")
-    init_db_pool(db_url)
-
-    yield
-    logger.info("[NEO-Sentinel] Shutting down API...")
-    close_db_pool()
+        yield
+    finally:
+        loader.cancel()
+        with suppress(asyncio.CancelledError):
+            await loader
+        close_db_pool()
 
 
 app = FastAPI(title="Asteroid Hazard Classifier", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    request_id = uuid.uuid4().hex[:12]
+    started = time.monotonic()
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        response = _sanitized_error(request_id, exc)
+    response.headers["X-Request-ID"] = request_id
+    route = getattr(request.scope.get("route"), "path", "<unmatched>")
+    if route in {"/predict", "/explain", "/dashboard/recent", "/ready", "/health/dependencies"}:
+        response.headers["Cache-Control"] = "no-store"
+    logger.info(f"[{request_id}] {route} {time.monotonic() - started:.4f}s -> {response.status_code}")
+    return response
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    detail = [{key: error[key] for key in ("loc", "msg", "type")} for error in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": detail})
+
+
+def _sanitized_error(request_id: str, exc: Exception) -> JSONResponse:
+    logger.error(f"[{request_id}] Request failed ({type(exc).__name__})")
+    if isinstance(exc, (ModelNotLoadedError, DatabaseTelemetryError)):
+        code, message = 503, "A required service dependency is temporarily unavailable."
+    elif isinstance(exc, AsteroidPipelineError):
+        code, message = 400, "Prediction request could not be processed."
+    else:
+        code, message = 500, "An unexpected internal error occurred."
+    error = type(exc).__name__ if code != 500 else "InternalServerError"
+    return JSONResponse(status_code=code, content={"error": error, "message": message, "request_id": request_id})
+
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=get_allowed_cors_origins(),
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
+    expose_headers=["X-Request-ID", "X-Telemetry-Stale"],
 )
-
-
-@app.middleware("http")
-async def log_requests(request: Request, call_next):
-    request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
-    request.state.request_id = request_id
-    start_time = time.time()
-    response = await call_next(request)
-    response.headers["X-Request-ID"] = request_id
-    process_time = time.time() - start_time
-    _noisy = ("/queue", "/run", "/info", "/heartbeat", "/upload", "/theme.css")
-    if not any(request.url.path.startswith(p) for p in _noisy):
-        logger.info(
-            f"[{request_id}] Request {request.method} {request.url.path} "
-            f"completed in {process_time:.4f}s -> {response.status_code}"
-        )
-    return response
-
-
-@app.exception_handler(Exception)
-async def global_exception_handler(request: Request, exc: Exception):
-    request_id = getattr(request.state, "request_id", uuid.uuid4().hex[:12])
-    logger.error(f"[{request_id}] Unhandled exception ({type(exc).__name__}): {exc}")
-
-    if isinstance(exc, (ModelNotLoadedError, DatabaseTelemetryError)):
-        return JSONResponse(
-            status_code=503,
-            content={
-                "error": type(exc).__name__,
-                "message": "A required service dependency is temporarily unavailable.",
-                "request_id": request_id,
-            },
-        )
-    if isinstance(exc, AsteroidPipelineError):
-        return JSONResponse(
-            status_code=400,
-            content={
-                "error": type(exc).__name__,
-                "message": "Prediction request could not be processed.",
-                "request_id": request_id,
-            },
-        )
-    return JSONResponse(
-        status_code=500,
-        content={
-            "error": "InternalServerError",
-            "message": "An unexpected internal error occurred.",
-            "request_id": request_id,
-        },
-    )
-
 
 app.include_router(router)
 app.include_router(dashboard_router, prefix="/dashboard")
@@ -218,44 +181,37 @@ app.include_router(dashboard_router, prefix="/dashboard")
 
 @app.get("/health", tags=["ops"])
 async def health_check():
-    """Zero-I/O liveness probe for load balancers."""
     return {"status": "ok", "service": "NEO-Sentinel"}
 
 
 @app.get("/ready", response_model=ReadinessResponse, tags=["ops"])
 def readiness_check(request: Request):
-    """Readiness probe attesting the actual in-memory loaded model and telemetry DB state."""
-    predictor = getattr(request.app.state, "predictor", None)
+    release = getattr(request.app.state, "release", None)
+    predictor, source_sha = release or (getattr(request.app.state, "predictor", None), None)
     start_time = getattr(request.app.state, "start_time", time.monotonic())
-    uptime = round(max(0.0, time.monotonic() - start_time), 2)
-
     db_status = DependencyStatus(**check_db_health())
     model_loaded = predictor is not None and getattr(predictor, "model", None) is not None
-
+    version = getattr(predictor, "model_version", None)
     model_info = LoadedModelInfo(
-        model_uri=getattr(predictor, "model_uri", None) if predictor else None,
-        model_alias="champion",
-        model_version=getattr(predictor, "model_version", None) if predictor else None,
-        run_id=getattr(predictor, "run_id", None) if predictor else None,
+        model_uri=f"models:/asteroid-hazard-classifier/{version}" if version else None,
+        model_version=version,
+        run_id=getattr(predictor, "run_id", None),
         loaded=model_loaded,
-        anomaly_detector_loaded=bool(predictor and getattr(predictor, "anomaly_detector", None) is not None),
-        shap_explainer_loaded=bool(predictor and getattr(predictor, "explainer", None) is not None),
+        anomaly_detector_loaded=getattr(predictor, "anomaly_detector", None) is not None,
+        shap_explainer_loaded=getattr(predictor, "explainer", None) is not None,
     )
-
     if not model_loaded:
-        overall = "unavailable"
-        status_code = 503
-    elif not db_status.healthy or db_status.user_id_column_present is False:
-        overall = "degraded"
-        status_code = 200
+        overall, status_code = "unavailable", 503
+    elif not (
+        db_status.healthy and db_status.user_id_column_present is True and model_info.shap_explainer_loaded
+    ):
+        overall, status_code = "degraded", 200
     else:
-        overall = "ready"
-        status_code = 200
-
+        overall, status_code = "ready", 200
     payload = ReadinessResponse(
         status=overall,
-        service="NEO-Sentinel",
-        uptime_seconds=uptime,
+        source_sha=source_sha,
+        uptime_seconds=round(max(0.0, time.monotonic() - start_time), 2),
         loaded_model=model_info,
         dependencies={"database": db_status},
     )
@@ -264,10 +220,9 @@ def readiness_check(request: Request):
 
 @app.get("/health/dependencies", response_model=DependencyHealthResponse, tags=["ops"])
 def dependency_health():
-    """Active dependency health check returning HTTP 503 when DB or MLflow is degraded."""
     db_status = DependencyStatus(**check_db_health())
     mlflow_status = _check_mlflow_health()
-    all_healthy = db_status.healthy and mlflow_status.healthy
+    all_healthy = db_status.healthy and db_status.user_id_column_present is True and mlflow_status.healthy
     payload = DependencyHealthResponse(
         status="healthy" if all_healthy else "degraded",
         timestamp_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),

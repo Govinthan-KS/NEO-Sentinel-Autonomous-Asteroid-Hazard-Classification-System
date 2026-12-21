@@ -3,11 +3,11 @@ import threading
 import time
 from typing import Any, List
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse
 from mlflow.tracking import MlflowClient
 
-from asteroid_classifier.api.auth import get_current_user, hash_identifier
+from asteroid_classifier.api.auth import get_current_user
 from asteroid_classifier.api.schemas import (
     ChampionMetricsResponse,
     DashboardSummaryResponse,
@@ -37,36 +37,49 @@ class _BoundedTTLCache:
         self._ttl = ttl_seconds
         self._lock = threading.Lock()
         self._store: dict[str, tuple[float, Any]] = {}
+        self._refreshing: set[str] = set()
+        self._retry_at: dict[str, float] = {}
 
-    def get(self, key: str) -> tuple[bool, Any]:
+    def fetch(self, key: str, load) -> tuple[Any, bool]:
         now = time.monotonic()
         with self._lock:
-            entry = self._store.get(key)
-            if entry is None:
-                return False, None
-            ts, value = entry
-            if now - ts <= self._ttl:
-                return True, value
-            return False, value
+            ts, value = self._store.get(key, (0, None))
+            if value is not None and now - ts <= self._ttl:
+                return value, False
+            if key in self._refreshing or now < self._retry_at.get(key, 0):
+                if value is not None and now - ts <= 900:
+                    return value, True
+                raise RuntimeError("MLflow refresh unavailable")
+            self._refreshing.add(key)
 
-    def get_stale(self, key: str) -> tuple[bool, Any]:
-        with self._lock:
-            entry = self._store.get(key)
-            if entry is None:
-                return False, None
-            return True, entry[1]
+        try:
+            result = load()
+        except Exception as exc:
+            logger.warning(f"MLflow {key} refresh failed ({type(exc).__name__})")
+            with self._lock:
+                self._retry_at[key] = time.monotonic() + 15
+            if value is not None and time.monotonic() - ts <= 900:
+                return value, True
+            raise RuntimeError("MLflow query unavailable") from None
+        else:
+            self.set(key, result)
+            return result, False
+        finally:
+            with self._lock:
+                self._refreshing.discard(key)
 
     def set(self, key: str, value: Any) -> None:
-        now = time.monotonic()
         with self._lock:
             if len(self._store) >= self._maxsize and key not in self._store:
-                oldest_key = min(self._store.items(), key=lambda kv: kv[1][0])[0]
-                del self._store[oldest_key]
-            self._store[key] = (now, value)
+                oldest = min(self._store, key=lambda name: self._store[name][0])
+                del self._store[oldest]
+            self._store[key] = (time.monotonic(), value)
+            self._retry_at.pop(key, None)
 
     def clear(self) -> None:
         with self._lock:
             self._store.clear()
+            self._retry_at.clear()
 
 
 _mlflow_cache = _BoundedTTLCache(maxsize=32, ttl_seconds=90.0)
@@ -75,6 +88,7 @@ _mlflow_cache = _BoundedTTLCache(maxsize=32, ttl_seconds=90.0)
 def _degraded_response(error_code: str, message: str, status_code: int = 503) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
+        headers={"Cache-Control": "no-store"},
         content={
             "status": "degraded",
             "error": error_code,
@@ -178,60 +192,42 @@ def _fetch_leaderboard_from_mlflow() -> List[LeaderboardRun]:
 
 
 @router.get("/champion", response_model=ChampionMetricsResponse)
-def get_champion_metrics(request: Request):
+def get_champion_metrics(request: Request, response: Response):
     predictor = getattr(request.app.state, "predictor", None)
     loaded_run_id = getattr(predictor, "run_id", None) if predictor else None
     loaded_version = getattr(predictor, "model_version", None) if predictor else None
 
-    fresh, cached = _mlflow_cache.get("champion")
-    if fresh and cached is not None:
-        resp = cached.model_copy()
-    else:
-        try:
-            resp = _fetch_champion_from_mlflow()
-            _mlflow_cache.set("champion", resp)
-        except Exception as exc:
-            logger.error(f"Failed to fetch champion metrics: {type(exc).__name__}")
-            has_stale, stale_val = _mlflow_cache.get_stale("champion")
-            if has_stale and stale_val is not None:
-                resp = stale_val.model_copy()
-            else:
-                return JSONResponse(
-                    status_code=503,
-                    content={
-                        "status": "degraded",
-                        "error": "mlflow_unavailable",
-                        "message": "MLflow registry metrics are temporarily unavailable.",
-                        "loaded_run_id": loaded_run_id,
-                        "loaded_version": loaded_version,
-                    },
-                )
+    try:
+        cached, stale = _mlflow_cache.fetch("champion", _fetch_champion_from_mlflow)
+    except RuntimeError:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "degraded",
+                "error": "mlflow_unavailable",
+                "message": "MLflow registry metrics are temporarily unavailable.",
+                "loaded_run_id": loaded_run_id,
+                "loaded_version": loaded_version,
+            },
+        )
+    response.headers["X-Telemetry-Stale"] = str(stale).lower()
+    resp = cached.model_copy()
 
     resp.loaded_run_id = loaded_run_id
     resp.loaded_version = loaded_version
     resp.serving_matches_registry = (
-        bool(loaded_run_id and resp.run_id and loaded_run_id == resp.run_id)
-        if loaded_run_id is not None
+        (loaded_run_id, loaded_version) == (resp.run_id, resp.version)
+        if not stale and loaded_run_id is not None and loaded_version is not None
         else None
     )
     return resp
 
 
 @router.get("/leaderboard", response_model=List[LeaderboardRun])
-def get_leaderboard():
-    fresh, cached = _mlflow_cache.get("leaderboard")
-    if fresh and cached is not None:
-        return cached
-
+def get_leaderboard(response: Response):
     try:
-        results = _fetch_leaderboard_from_mlflow()
-        _mlflow_cache.set("leaderboard", results)
-        return results
-    except Exception as exc:
-        logger.error(f"Failed to fetch leaderboard: {type(exc).__name__}")
-        has_stale, stale_val = _mlflow_cache.get_stale("leaderboard")
-        if has_stale and stale_val is not None:
-            return stale_val
+        results, stale = _mlflow_cache.fetch("leaderboard", _fetch_leaderboard_from_mlflow)
+    except RuntimeError:
         return JSONResponse(
             status_code=503,
             content={
@@ -240,10 +236,12 @@ def get_leaderboard():
                 "message": "MLflow experiment leaderboard is temporarily unavailable.",
             },
         )
+    response.headers["X-Telemetry-Stale"] = str(stale).lower()
+    return results
 
 
 @router.get("/summary", response_model=DashboardSummaryResponse)
-def get_summary():
+def get_summary(request: Request):
     """Public privacy-safe aggregate summary across all predictions."""
     try:
         with get_db_connection() as conn:
@@ -254,9 +252,8 @@ def get_summary():
                         COUNT(*),
                         SUM(CASE WHEN is_hazardous = true THEN 1 ELSE 0 END),
                         SUM(CASE WHEN is_anomaly = true THEN 1 ELSE 0 END),
-                        SUM(CASE WHEN is_anomaly IS NOT NULL THEN 1 ELSE 0 END),
-                        (SELECT model_run_id FROM predictions ORDER BY created_at DESC LIMIT 1)
-                    FROM predictions
+                        SUM(CASE WHEN is_anomaly IS NOT NULL THEN 1 ELSE 0 END)
+                    FROM public.predictions
                     """
                 )
                 row = cur.fetchone()
@@ -271,7 +268,7 @@ def get_summary():
     hazards = int(row[1] or 0) if row else 0
     anomalies = int(row[2] or 0) if row else 0
     anomaly_total = int(row[3] or 0) if row else 0
-    current_model_run_id = row[4] if row else None
+    current_model_run_id = getattr(getattr(request.app.state, "predictor", None), "run_id", None)
 
     return DashboardSummaryResponse(
         total_predictions=total,
@@ -283,6 +280,7 @@ def get_summary():
 
 @router.get("/recent", response_model=List[RecentPrediction])
 def get_recent(
+    response: Response,
     limit: int = Query(default=20, ge=1, le=50),
     current_user: dict = Depends(get_current_user),
 ):
@@ -292,18 +290,15 @@ def get_recent(
     server-side. Fails closed with 503 if migration 0002 (user_id column) is not
     yet applied so unattributed legacy records can never be exposed to users.
     """
+    response.headers["Cache-Control"] = "private, no-store"
     user_id = current_user.get("user_id")
     if not user_id:
         return JSONResponse(status_code=401, content={"detail": "User ID missing in token."})
 
     try:
         with get_db_connection() as conn:
-            has_uid = is_user_id_column_present()
+            has_uid = is_user_id_column_present(conn)
             if not has_uid:
-                logger.warning(
-                    f"Blocking /dashboard/recent for user ref {hash_identifier(user_id)}: "
-                    "predictions.user_id column absent (migration 0002 required)."
-                )
                 return _degraded_response(
                     "privacy_migration_required",
                     "Per-user prediction history requires database migration 0002.",
@@ -325,7 +320,7 @@ def get_recent(
                         is_anomaly,
                         anomaly_score,
                         model_run_id
-                    FROM predictions
+                    FROM public.predictions
                     WHERE user_id = %s
                     ORDER BY created_at DESC
                     LIMIT %s
@@ -368,12 +363,13 @@ def get_trends(days: int = Query(default=30, ge=1, le=365)):
                 cur.execute(
                     """
                     SELECT
-                        date_trunc('day', created_at) AS day,
+                        date_trunc('day', created_at AT TIME ZONE 'UTC') AS day,
                         COUNT(*) AS total,
                         SUM(CASE WHEN is_hazardous = true THEN 1 ELSE 0 END) AS hazardous,
                         SUM(CASE WHEN is_anomaly = true THEN 1 ELSE 0 END) AS anomalies
-                    FROM predictions
-                    WHERE created_at >= NOW() - make_interval(days => %s)
+                    FROM public.predictions
+                    WHERE created_at >= (date_trunc('day', now() AT TIME ZONE 'UTC')
+                        - make_interval(days => %s - 1)) AT TIME ZONE 'UTC'
                     GROUP BY day
                     ORDER BY day ASC
                     """,

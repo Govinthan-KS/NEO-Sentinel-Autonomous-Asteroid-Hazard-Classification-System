@@ -1,24 +1,14 @@
+import time
+from unittest.mock import MagicMock
+from uuid import uuid4
+
+import jwt
 import pytest
-from fastapi import FastAPI
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
-from unittest.mock import MagicMock, patch
 
-from asteroid_classifier.api.auth import (
-    ALLOWED_JWT_ALGORITHMS,
-    CONTACT_RATE_LIMIT_STATE,
-    RATE_LIMIT_STATE,
-    get_client_ip,
-    rate_limit_contact,
-)
+from asteroid_classifier.api import auth
 from asteroid_classifier.api.main import app
-
-
-class MockPrediction:
-    is_hazardous = True
-    confidence = 0.99
-    is_anomaly = False
-    anomaly_score = 0.1
-
 
 DUMMY_FEATURES = {
     "absolute_magnitude_h": 20.0,
@@ -29,103 +19,105 @@ DUMMY_FEATURES = {
 }
 
 
-@pytest.fixture(autouse=True)
-def reset_state():
-    RATE_LIMIT_STATE.clear()
-    CONTACT_RATE_LIMIT_STATE.clear()
-    app.state.predictor = MagicMock()
-    app.state.predictor.run_id = "run_test_123"
-    app.state.predictor.model_version = "18"
-    app.state.predictor.predict.return_value = MockPrediction()
-    yield
-    RATE_LIMIT_STATE.clear()
-    CONTACT_RATE_LIMIT_STATE.clear()
-
-
-def test_hs256_excluded_from_jwks_algorithms():
-    assert "HS256" not in ALLOWED_JWT_ALGORITHMS
-    assert set(ALLOWED_JWT_ALGORITHMS) == {"ES256", "ES384", "RS256", "PS256"}
-
-
-def test_unauthenticated_request_rejected():
-    client = TestClient(app)
-    response = client.post("/predict", json=DUMMY_FEATURES)
-    assert response.status_code in (401, 403)
-
-
-@patch("asteroid_classifier.api.auth.jwks_client.get_signing_key_from_jwt")
-@patch("asteroid_classifier.api.auth.jwt.decode")
-def test_authenticated_request_passes(mock_jwt_decode, mock_get_signing_key):
-    mock_jwt_decode.return_value = {
-        "sub": "test_user_123",
-        "email": "test@example.com",
+@pytest.fixture
+def signed_session(monkeypatch):
+    monkeypatch.setattr(auth, "SUPABASE_URL", "https://example.supabase.co")
+    client = jwt.PyJWKClient("https://example.supabase.co/local-jwks", cache_jwk_set=False)
+    monkeypatch.setattr(auth, "jwks_client", client)
+    monkeypatch.setattr(auth, "_next_jwks_lookup", 0.0)
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    public = jwt.algorithms.ECAlgorithm.to_jwk(private_key.public_key(), as_dict=True)
+    public.update(kid="signing-key", use="sig", alg="ES256")
+    jwks = {"keys": [public]}
+    fetch = MagicMock(return_value=jwks)
+    monkeypatch.setattr(client, "fetch_data", fetch)
+    monkeypatch.setattr(auth, "_cached_signing_keys", (0.0, {}))
+    claims = {
+        "sub": str(uuid4()),
+        "iss": f"{auth.SUPABASE_URL}/auth/v1",
+        "aud": "authenticated",
         "role": "authenticated",
+        "exp": int(time.time()) + 600,
     }
+
+    def encode(**overrides):
+        payload = {key: value for key, value in (claims | overrides).items() if value is not None}
+        return jwt.encode(payload, private_key, algorithm="ES256", headers={"kid": "signing-key"})
+
+    return encode, fetch
+
+
+def test_auth_requires_real_valid_claims(signed_session):
+    encode, _ = signed_session
+    assert auth._decode_token(encode())["role"] == "authenticated"
+
+
+@pytest.mark.parametrize("claims", [
+    {"iss": "https://other.example/auth/v1"},
+    {"aud": "wrong"},
+    {"exp": None},
+    {"exp": 1},
+    {"sub": None},
+    {"sub": "not-a-uuid"},
+    {"role": "service_role"},
+    {"role": None},
+    {"nbf": 4000000000},
+])
+def test_ineligible_claims_return_401(signed_session, claims):
+    encode, _ = signed_session
+    response = TestClient(app).post(
+        "/predict", json=DUMMY_FEATURES, headers={"Authorization": f"Bearer {encode(**claims)}"}
+    )
+    assert response.status_code == 401
+
+
+def test_symmetric_token_rejected_before_key_lookup(signed_session):
+    _, fetch = signed_session
+    token = jwt.encode({"sub": str(uuid4())}, "unit-test-only" * 4, algorithm="HS256", headers={"kid": "test"})
+    with pytest.raises(jwt.InvalidTokenError):
+        auth._decode_token(token)
+    fetch.assert_not_called()
+
+
+def test_jwks_repeated_unknown_keys_are_throttled(signed_session):
+    _, fetch = signed_session
+    with pytest.raises(jwt.InvalidTokenError):
+        auth._signing_key("unknown-a")
+    with pytest.raises(jwt.InvalidTokenError):
+        auth._signing_key("unknown-b")
+    assert fetch.call_count == 1
+    assert auth._signing_key("signing-key").algorithm_name == "ES256"
+
+
+def test_authenticated_prediction_limit_uses_subject(signed_session, monkeypatch):
+    encode, _ = signed_session
+    predictor = MagicMock()
+    predictor.model_version = "18"
+    predictor.run_id = "test-run"
+    predictor.predict.return_value = MagicMock(
+        is_hazardous=True, confidence=0.99, is_anomaly=False, anomaly_score=0.1,
+        explanations=None, base_value=None, output_space=None,
+    )
+    monkeypatch.setattr(app.state, "predictor", predictor, raising=False)
     client = TestClient(app)
-    headers = {"Authorization": "Bearer fake-jwt-token"}
-    response = client.post("/predict", json=DUMMY_FEATURES, headers=headers)
-    assert response.status_code == 200
-    assert response.json()["is_hazardous"] is True
-    _, kwargs = mock_jwt_decode.call_args
-    assert kwargs["algorithms"] == ALLOWED_JWT_ALGORITHMS
+    token = encode()
+    for _ in range(auth.MAX_REQUESTS_PER_WINDOW):
+        r = client.post("/predict", json=DUMMY_FEATURES, headers={"Authorization": f"Bearer {token}"})
+        assert r.status_code == 200
+    denied = client.post("/explain", json=DUMMY_FEATURES, headers={"Authorization": f"Bearer {encode()}"})
+    assert denied.status_code == 429
 
 
-@patch("asteroid_classifier.api.auth.jwks_client.get_signing_key_from_jwt")
-@patch("asteroid_classifier.api.auth.jwt.decode")
-def test_rate_limiting_predict_10_per_minute(mock_jwt_decode, mock_get_signing_key):
-    mock_jwt_decode.return_value = {
-        "sub": "test_user_rate_limit",
-        "email": "test@example.com",
-        "role": "authenticated",
-    }
-    client = TestClient(app)
-    headers = {"Authorization": "Bearer fake-jwt-token"}
-    for i in range(10):
-        resp = client.post("/predict", json=DUMMY_FEATURES, headers=headers)
-        assert resp.status_code == 200, f"Request {i+1} failed: {resp.text}"
-    resp11 = client.post("/predict", json=DUMMY_FEATURES, headers=headers)
-    assert resp11.status_code == 429
-    assert "Rate limit exceeded" in resp11.json()["detail"]
+def test_anonymous_request_rejected():
+    assert TestClient(app).post("/predict", json=DUMMY_FEATURES).status_code == 401
 
 
-def test_forwarded_headers_not_trusted_by_default(monkeypatch):
-    monkeypatch.setenv("TRUST_PROXY_HEADERS", "false")
-    req = MagicMock()
-    req.client.host = "198.51.100.10"
-    req.headers = {"x-forwarded-for": "1.2.3.4, 5.6.7.8"}
-    assert get_client_ip(req) == "198.51.100.10"
-
-
-def test_forwarded_headers_select_rightmost_untrusted_hop(monkeypatch):
+def test_contact_quota_ignores_forwarded_headers(monkeypatch):
+    monkeypatch.setattr(auth, "CONTACT_RATE_LIMIT_STATE", {})
     monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")
-    monkeypatch.setenv("TRUSTED_PROXY_COUNT", "1")
-    req = MagicMock()
-    req.client.host = "10.0.0.1"
-    # Attacker prepended 127.0.0.1; trusted proxy appended real client IP 203.0.113.50
-    req.headers = {"x-forwarded-for": "127.0.0.1, 203.0.113.50"}
-    assert get_client_ip(req) == "203.0.113.50"
-
-
-def test_contact_rate_limit_ignores_spoofed_xff_when_disabled(monkeypatch):
-    monkeypatch.setenv("TRUST_PROXY_HEADERS", "false")
-    test_app = FastAPI()
-
-    @test_app.post("/c")
-    def _c(u=None):
-        return {"ok": True}
-
-    req1 = MagicMock()
-    req1.client.host = "198.51.100.99"
-    req1.headers = {"x-forwarded-for": "1.1.1.1"}
-    req2 = MagicMock()
-    req2.client.host = "198.51.100.99"
-    req2.headers = {"x-forwarded-for": "2.2.2.2"}
-
-    for _ in range(3):
-        rate_limit_contact(req1, current_user=None)
-
-    from fastapi import HTTPException
-
-    with pytest.raises(HTTPException) as exc_info:
-        rate_limit_contact(req2, current_user=None)
-    assert exc_info.value.status_code == 429
+    monkeypatch.setenv("RESEND_API_KEY", "")
+    client = TestClient(app)
+    form = {"name": "Guest", "email": "guest@example.test", "subject": "Hi", "message": "Message"}
+    for _ in range(auth.CONTACT_MAX_REQUESTS):
+        assert client.post("/contact", json=form).status_code == 503
+    assert client.post("/contact", json=form, headers={"X-Forwarded-For": "192.0.2.42"}).status_code == 429

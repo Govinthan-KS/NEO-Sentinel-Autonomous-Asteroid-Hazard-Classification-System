@@ -24,6 +24,7 @@ WORKDIR /app
 # System dependencies (minimal — only what slim removes that we need)
 # ---------------------------------------------------------------------------
 RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
         curl \
         libgomp1 \
     && rm -rf /var/lib/apt/lists/*
@@ -32,7 +33,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Layer 1: Install Poetry
 # Pinned via pip to avoid upstream version drift
 # ---------------------------------------------------------------------------
-RUN pip install --no-cache-dir "poetry>=1.8.0,<3.0.0"
+RUN pip install --no-cache-dir "poetry>=2.0,<3.0"
 
 # ---------------------------------------------------------------------------
 # Layer 2: Install Python dependencies
@@ -40,7 +41,7 @@ RUN pip install --no-cache-dir "poetry>=1.8.0,<3.0.0"
 # unless dependencies actually change. Source code changes don't bust it.
 # ---------------------------------------------------------------------------
 COPY pyproject.toml poetry.lock ./
-RUN poetry install --no-interaction --no-ansi --only main
+RUN poetry install --no-interaction --no-ansi --only main --no-root
 
 # ---------------------------------------------------------------------------
 # Layer 3: Application source (Layered Architecture compliance)
@@ -52,9 +53,10 @@ COPY configs/ ./configs/
 
 # ---------------------------------------------------------------------------
 # Layer 4: Entrypoint script & non-root user hardening
-# Performs environment validation before handing off to Uvicorn
+# Start Uvicorn while model and database dependencies initialize independently.
 # ---------------------------------------------------------------------------
 COPY docker/entrypoint.sh ./entrypoint.sh
+COPY docker/release.json ./docker/release.json
 RUN chmod +x ./entrypoint.sh \
     && adduser --disabled-password --gecos "" appuser \
     && chown -R appuser:appuser /app

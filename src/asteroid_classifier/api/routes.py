@@ -7,7 +7,6 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, R
 
 from asteroid_classifier.api.auth import (
     get_current_user,
-    hash_identifier,
     rate_limit_contact,
     rate_limit_predict,
 )
@@ -38,9 +37,6 @@ def predict(
     current_user: dict = Depends(get_current_user),
     _: dict = Depends(rate_limit_predict),
 ):
-    user_ref = hash_identifier(current_user.get("user_id"))
-    logger.info(f"Received prediction request (include_explanation={include_explanation}) for user ref {user_ref}")
-
     predictor = getattr(request.app.state, "predictor", None)
     if predictor is None:
         raise ModelNotLoadedError("Champion model is not currently loaded.")
@@ -72,10 +68,6 @@ def predict(
         base_value=getattr(res, "base_value", None),
         output_space=getattr(res, "output_space", None),
     )
-    logger.info(
-        f"Returning prediction (model_version={model_version}): "
-        f"is_hazardous={res.is_hazardous}, confidence={res.confidence:.4f}"
-    )
 
     background_tasks.add_task(
         log_prediction,
@@ -94,15 +86,14 @@ def explain(
     current_user: dict = Depends(get_current_user),
     _: dict = Depends(rate_limit_predict),
 ):
-    user_ref = hash_identifier(current_user.get("user_id"))
-    logger.info(f"Received legacy /explain request for user ref {user_ref}")
-
     predictor = getattr(request.app.state, "predictor", None)
     if predictor is None:
         raise ModelNotLoadedError("Champion model is not currently loaded.")
 
     res = predictor.predict_and_explain(features.model_dump())
-    explanations = [FeatureContribution(**item) for item in (res.explanations or [])]
+    if res.explanations is None:
+        raise HTTPException(status_code=503, detail="SHAP explanation is temporarily unavailable.")
+    explanations = [FeatureContribution(**item) for item in res.explanations]
 
     return ExplainResponse(
         is_hazardous=res.is_hazardous,
@@ -134,7 +125,6 @@ def contact(
         logger.error("Resend API key or destination email not configured.")
         raise HTTPException(status_code=503, detail="Contact email service unavailable.")
 
-    user_ref = hash_identifier(current_user.get("user_id")) if current_user else "Guest"
     safe_name = html.escape(payload.name, quote=True)
     safe_email = html.escape(payload.email, quote=True)
     safe_subject = html.escape(payload.subject, quote=True)
@@ -145,7 +135,6 @@ def contact(
     <div style="font-family: monospace; background-color: #05070d; color: #c7d3ee; padding: 20px;">
         <h2 style="color: #a3e635; border-bottom: 1px solid #1a2333; padding-bottom: 10px;">NEO-Sentinel Support Request</h2>
         <p><strong>From:</strong> {safe_name} &lt;{safe_email}&gt;</p>
-        <p><strong>User Ref:</strong> {user_ref}</p>
         <p><strong>Submitted (UTC):</strong> {submitted_utc}</p>
         <p><strong>Subject:</strong> {safe_subject}</p>
         <div style="background-color: #0a0d16; padding: 15px; border: 1px solid #1a2333; border-radius: 5px; margin-top: 20px;">
@@ -165,7 +154,7 @@ def contact(
                 "reply_to": payload.email,
             }
         )
-        logger.info(f"Contact email sent successfully (sender_ref={hash_identifier(payload.email)})")
+        logger.info("Contact email sent successfully")
         return {"status": "ok", "message": "Email sent successfully"}
     except Exception as exc:
         logger.error(f"Failed to send email via Resend: {type(exc).__name__}")
