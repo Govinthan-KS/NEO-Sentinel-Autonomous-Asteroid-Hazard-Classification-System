@@ -34,7 +34,7 @@ export function About() {
 
               <div className="prose prose-invert max-w-none text-text-secondary leading-relaxed">
                 <p className="mb-4">
-                  NEO-Sentinel combines multi-model candidate benchmarking with explainable AI and anomaly detection to flag Potentially Hazardous Asteroids — with the reasoning behind every call, not just a verdict.
+                  NEO-Sentinel combines multi-model candidate benchmarking with explainable AI and independent anomaly detection for PHA classification — providing signed SHAP feature contributions alongside every prediction.
                 </p>
                 <p className="mb-4">
                   XGBoost, LightGBM and Random Forest candidates are trained continuously; the strongest performer is promoted to champion. The entire MLOps pipeline lifecycle ensures that models are robustly evaluated on fresh telemetry data and only deployed if they meet strict performance thresholds.

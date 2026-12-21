@@ -15,6 +15,7 @@ from asteroid_classifier.core.logging import get_logger
 class PredictionResult:
     is_hazardous: bool
     confidence: float
+    pha_probability: Optional[float] = None
     is_anomaly: Optional[bool] = None
     anomaly_score: Optional[float] = None
     explanations: Optional[list[dict[str, Any]]] = None
@@ -147,11 +148,26 @@ class AsteroidPredictor:
                     probabilities = classifier.predict_proba(transformed)[0]
                     verdict = bool(np.argmax(probabilities))
                     confidence = float(max(probabilities))
+                    pha_probability = float(probabilities[1])
                 else:
                     verdict = bool(self.model.predict(df)[0])
-                    confidence = float(max(pipeline.predict_proba(df)[0])) if hasattr(pipeline, "predict_proba") else 1.0
+                    if hasattr(pipeline, "predict_proba"):
+                        probabilities = pipeline.predict_proba(df)[0]
+                        confidence = float(max(probabilities))
+                        pha_probability = (
+                            float(probabilities[1])
+                            if len(probabilities) >= 2
+                            else (confidence if verdict else 1.0 - confidence)
+                        )
+                    else:
+                        confidence = 1.0
+                        pha_probability = 1.0 if verdict else 0.0
 
-                result = PredictionResult(is_hazardous=verdict, confidence=confidence)
+                result = PredictionResult(
+                    is_hazardous=verdict,
+                    confidence=confidence,
+                    pha_probability=pha_probability,
+                )
                 if transformed is not None and self.anomaly_detector is not None:
                     try:
                         score = float(self.anomaly_detector.decision_function(transformed)[0])

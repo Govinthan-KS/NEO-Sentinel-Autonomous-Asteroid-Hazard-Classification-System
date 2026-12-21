@@ -55,7 +55,7 @@ export function Home() {
               {badge.label}
             </div>
             <h1 className="text-4xl md:text-[52px] leading-[1.15] md:leading-[1.08] font-bold tracking-tight mb-5">
-              Real-time hazard classification for near-Earth objects.
+              Real-time PHA classification for near-Earth objects.
             </h1>
             <p className="text-[17px] leading-[1.65] text-text-secondary max-w-[520px] mb-9">
               NEO-Sentinel combines multi-model candidate benchmarking with explainable AI and anomaly detection to flag Potentially Hazardous Asteroids — with the reasoning behind every call, not just a verdict.
@@ -64,7 +64,7 @@ export function Home() {
               <Link to="/predict" className="min-h-[44px] justify-center group relative inline-flex items-center gap-2.5 px-7 py-3.5 rounded-full bg-gradient-to-r from-primary to-accent-lime p-[1px] shadow-[0_0_20px_rgba(163,230,53,0.15)] hover:shadow-[0_0_30px_rgba(163,230,53,0.3)] transition-all overflow-hidden">
                 <span className="absolute inset-0 bg-background rounded-full transition-colors group-hover:bg-transparent"></span>
                 <span className="relative z-10 flex items-center gap-2 text-text-primary font-semibold text-[15px] group-hover:text-[#05070d] transition-colors">
-                  Classify an Asteroid
+                  Run a Prediction
                   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="group-hover:translate-x-1 transition-transform">
                     <line x1="5" y1="12" x2="19" y2="12"></line>
                     <polyline points="12 5 19 12 12 19"></polyline>
@@ -121,7 +121,7 @@ export function Home() {
             <GlassCard className="p-7">
               <svg width="30" height="30" viewBox="0 0 30 30" className="mb-4"><rect x="2" y="13" width="10" height="4" fill="var(--hazard-red)"/><rect x="13" y="13" width="7" height="4" fill="var(--accent-lime)"/><rect x="21" y="13" width="6" height="4" fill="var(--accent-lime)" opacity="0.6"/></svg>
               <h3 className="text-[17px] font-bold mb-2.5">Explainable by Design</h3>
-              <p className="text-[14px] leading-[1.6] text-text-secondary m-0">Every verdict ships with a SHAP breakdown — signed, per-feature contributions showing exactly what pushed the call.</p>
+              <p className="text-[14px] leading-[1.6] text-text-secondary m-0">Every prediction ships with a SHAP breakdown — signed, per-feature contributions showing what pushed the PHA classification score.</p>
             </GlassCard>
             <GlassCard className="p-7">
               <svg width="30" height="30" viewBox="0 0 30 30" className="mb-4"><circle cx="7" cy="20" r="2.4" fill="var(--primary)"/><circle cx="13" cy="16" r="2.4" fill="var(--primary)"/><circle cx="19" cy="21" r="2.4" fill="var(--primary)"/><circle cx="25" cy="6" r="3.2" fill="none" stroke="var(--hazard-red)" strokeWidth="1.6"/></svg>

@@ -59,6 +59,7 @@ def predict(
     response = PredictionResponse(
         is_hazardous=res.is_hazardous,
         confidence=res.confidence,
+        pha_probability=getattr(res, "pha_probability", None),
         is_anomaly=getattr(res, "is_anomaly", None),
         anomaly_score=getattr(res, "anomaly_score", None),
         model_alias="champion",
@@ -98,6 +99,7 @@ def explain(
     return ExplainResponse(
         is_hazardous=res.is_hazardous,
         confidence=res.confidence,
+        pha_probability=getattr(res, "pha_probability", None),
         is_anomaly=res.is_anomaly,
         anomaly_score=res.anomaly_score,
         model_alias="champion",
