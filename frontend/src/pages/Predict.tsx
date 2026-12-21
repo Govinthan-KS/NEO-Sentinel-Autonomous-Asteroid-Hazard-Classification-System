@@ -96,7 +96,7 @@ export function Predict() {
         if (predictRes.status === 422 && errorData?.detail && Array.isArray(errorData.detail)) {
           const issues = errorData.detail.map((err: any) => {
             const field = err.loc[err.loc.length - 1];
-            return `${field.replace(/_/g, ' ')} (${err.msg})`;
+            return `${String(field ?? 'request').replace(/_/g, ' ')} (${err.msg})`;
           }).join(', ');
           throw Object.assign(new Error(`Invalid Input: ${issues}`), { status: predictRes.status });
         }
@@ -130,9 +130,12 @@ export function Predict() {
       setBaseValue(typeof predictData.base_value === 'number' ? predictData.base_value : null);
       setOutputSpace(typeof predictData.output_space === 'string' ? predictData.output_space : null);
 
-      showSuccessToast('Classification Complete', 'Prediction and SHAP explanations generated successfully.');
+      showSuccessToast(
+        'Classification Complete',
+        Array.isArray(predictData.explanations) ? 'Prediction and SHAP explanation available.' : 'Prediction available. SHAP is temporarily unavailable.'
+      );
     } catch (err: any) {
-      if (err?.name === 'AbortError' || err?.status === 503) {
+      if (err?.name === 'AbortError' || [502, 503, 504].includes(err?.status)) {
         setColdStartWaking(true);
         setError(
           err?.name === 'AbortError'

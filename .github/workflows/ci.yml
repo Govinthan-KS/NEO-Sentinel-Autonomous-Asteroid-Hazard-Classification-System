@@ -17,7 +17,7 @@ on:
   push:
     branches:
       - main
-      - "phase-*"
+      - "phase-*/**"
   pull_request:
     branches:
       - main
@@ -49,7 +49,7 @@ jobs:
 
       - name: Install Poetry and dev dependencies
         run: |
-          pip install --quiet "poetry>=1.8.0,<3.0.0"
+          pip install --quiet "poetry>=2.0,<3.0"
           poetry install --no-interaction --no-ansi --with dev
 
       - name: Lint backend source and tests with Ruff
@@ -88,6 +88,19 @@ jobs:
       - name: Build frontend bundle
         run: npm run build
 
+      - name: Run Chromium dashboard and export regression
+        env:
+          VITE_SUPABASE_URL: https://phase1-test.supabase.co
+          VITE_SUPABASE_ANON_KEY: test-only-anon-key
+          VITE_API_BASE_URL: http://localhost:7860
+        run: |
+          npx playwright install --with-deps chromium
+          npm run dev -- --host 127.0.0.1 --port 5173 --strictPort &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:5173/ >/dev/null
+          node tests/e2e.mjs
+
       - name: Verify vulnerable xlsx package is absent
         run: |
           node -e '
@@ -111,3 +124,38 @@ jobs:
 
       - name: Run production dependency vulnerability audit
         run: npm audit --omit=dev --audit-level=high
+
+  migrations:
+    name: PostgreSQL Migration & RLS Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: disposable-ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 3s --health-retries 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: Run transactional migration regressions
+        env:
+          PGPASSWORD: disposable-ci
+        run: psql -X -h 127.0.0.1 -U postgres -d postgres -f tests/integration/phase1_migrations.sql
+
+  container-smoke:
+    name: Backend Docker Liveness
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Build and probe the image without service credentials
+        run: |
+          docker build -t neo-sentinel-ci .
+          container=$(docker run --detach --rm -p 127.0.0.1:7860:7860 neo-sentinel-ci)
+          trap 'docker stop "$container" >/dev/null' EXIT
+          curl -fsS --retry 12 --retry-all-errors --retry-delay 3 --max-time 3 http://127.0.0.1:7860/health

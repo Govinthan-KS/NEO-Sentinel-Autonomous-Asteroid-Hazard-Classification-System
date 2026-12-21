@@ -1,40 +1,97 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright';
 
-(async () => {
-  console.log('Starting frontend E2E test...');
-  
-  // Launch browser
-  const browser = await chromium.launch();
-  const context = await browser.newContext();
-  const page = await context.newPage();
+// Start Vite with VITE_SUPABASE_URL=https://phase1-test.supabase.co,
+// VITE_SUPABASE_ANON_KEY=test-only-anon-key, VITE_API_BASE_URL=http://localhost:7860.
+const app = process.env.PHASE1_BROWSER_URL || 'http://127.0.0.1:5173';
+const browser = await chromium.launch();
+try {
+  const guest = await browser.newPage();
+  let guestHistoryRequests = 0;
+  await mockApi(guest, () => { guestHistoryRequests++; });
+  await guest.goto(app + '/dashboard');
+  await guest.getByText('Sign in to view your private prediction history.').waitFor();
+  await guest.getByText('7,001', { exact: true }).waitFor();
+  await guest.getByText('Model Leaderboard Unavailable').waitFor();
+  assert.equal(guestHistoryRequests, 0);
+  await guest.goto(app + '/predict');
+  await guest.waitForURL('**/login');
+  await guest.getByText('Continue with Google', { exact: true }).waitFor();
+  await guest.close();
+  console.log('PASS public aggregates, isolated panel failure and guest route protection');
 
-  const FRONTEND_URL = 'http://localhost:5173'; // default vite port
+  const member = await browser.newPage();
+  await member.route('https://phase1-test.supabase.co/**', route => route.fulfill({ json: {} }));
+  await member.addInitScript(() => {
+    localStorage.setItem('sb-phase1-test-auth-token', JSON.stringify({
+      access_token: 'test-only-token',
+      refresh_token: 'test-only-refresh-token',
+      expires_at: Math.floor(Date.now() / 1000) + 3600,
+      user: { id: '3faf6b08-653e-4e6f-8702-c7566f573e39', email: 'member@example.test', user_metadata: {} },
+    }));
+  });
+  const headers = [];
+  await mockApi(member, request => headers.push(request.headers().authorization));
+  await member.goto(app + '/dashboard');
+  await member.getByRole('cell', { name: '95.0%' }).waitFor({ timeout: 8000 });
+  assert.ok(headers.length > 0 && headers.every(header => header === 'Bearer test-only-token'));
 
-  try {
-    console.log(`Navigating to ${FRONTEND_URL}/dashboard (Unauthenticated)...`);
-    await page.goto(`${FRONTEND_URL}/dashboard`);
-    
-    // Wait for redirect to /login
-    await page.waitForURL('**/login', { timeout: 5000 });
-    console.log('✅ Successfully redirected to /login');
-
-    // Verify Login page renders the correct button
-    console.log('Verifying Login page content...');
-    
-    // Check for Continue with Google text
-    const loginTextVisible = await page.isVisible('text="Continue with Google"');
-    if (loginTextVisible) {
-      console.log('✅ "Continue with Google" button is visible');
-    } else {
-      throw new Error('"Continue with Google" button not found on login page');
-    }
-    
-    console.log('All frontend E2E tests passed successfully!');
-
-  } catch (err) {
-    console.error('❌ Frontend E2E test failed:', err);
-    process.exit(1);
-  } finally {
-    await browser.close();
+  for (const [type, check] of [
+    ['CSV', bytes => assert.match(bytes.toString(), /' =PRIVATE-ROW/)],
+    ['XLSX', bytes => assert.equal(bytes.subarray(0, 4).toString('hex'), '504b0304')],
+  ]) {
+    const heading = member.getByRole('heading', { name: 'Your Private Prediction History' });
+    await heading.locator('..').getByRole('button', { name: 'Export' }).click();
+    const download = member.waitForEvent('download');
+    await member.getByRole('button', { name: 'Download .' + type }).click();
+    const file = await download;
+    assert.equal(file.suggestedFilename(), 'predictions_export.' + type.toLowerCase());
+    check(await readFile(await file.path()));
   }
-})();
+  console.log('PASS authenticated history, CSV formula neutralization and XLSX export');
+} finally {
+  await browser.close();
+}
+
+async function mockApi(page, onHistory) {
+  await page.route('http://localhost:7860/**', async route => {
+    const url = new URL(route.request().url());
+    const headers = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+      'Access-Control-Allow-Methods': 'GET, OPTIONS',
+    };
+    if (route.request().method() === 'OPTIONS') {
+      await route.fulfill({ status: 204, headers });
+      return;
+    }
+    if (url.pathname === '/dashboard/recent') {
+      onHistory(route.request());
+      await route.fulfill({ headers, json: [{
+        timestamp: ' =PRIVATE-ROW',
+        orbiting_body: 'Earth',
+        absolute_magnitude_h: 22,
+        estimated_diameter_min_km: 0.11,
+        estimated_diameter_max_km: 0.3,
+        relative_velocity_kmph: 45000,
+        miss_distance_km: 200000,
+        is_hazardous: false,
+        confidence: 0.95,
+        is_anomaly: false,
+        anomaly_score: 0.11,
+        model_run_id: 'sample-run',
+      }] });
+    } else if (url.pathname === '/dashboard/summary') {
+      await route.fulfill({ headers, json: { total_predictions: 7001, hazard_rate: 0.09, anomaly_rate: 0.02 } });
+    } else if (url.pathname === '/dashboard/leaderboard') {
+      await route.fulfill({ status: 200, headers, body: '<html>Proxy response</html>' });
+    } else if (url.pathname === '/dashboard/champion') {
+      await route.fulfill({ headers, json: { version: '18', run_id: 'sample-run' } });
+    } else if (url.pathname === '/ready') {
+      await route.fulfill({ status: 503, headers, body: 'Starting' });
+    } else {
+      await route.fulfill({ headers, json: [] });
+    }
+  });
+}

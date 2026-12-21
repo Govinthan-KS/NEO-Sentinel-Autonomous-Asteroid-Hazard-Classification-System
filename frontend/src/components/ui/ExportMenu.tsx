@@ -20,7 +20,7 @@ function sanitizeSpreadsheetCell(val: unknown): string | number | boolean {
   if (typeof val === 'number') return Number.isFinite(val) ? val : '';
   if (typeof val === 'boolean') return val;
   const str = String(val);
-  if (/^[=+\-@\t\r]/.test(str)) {
+  if (/^(?:[\t\r\n]|\s*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20])/u.test(str)) {
     return `'${str}`;
   }
   return str;

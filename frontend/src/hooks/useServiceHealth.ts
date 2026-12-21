@@ -46,61 +46,28 @@ export function useServiceHealth(): ServiceHealthState {
       });
 
       const data = await res.json().catch(() => null);
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || activeControllerRef.current !== controller) return;
 
-      const modelVersion =
-        data?.loaded_model_version ??
-        data?.model_version ??
-        (typeof data?.loaded_model === 'string'
-          ? data.loaded_model
-          : data?.loaded_model?.model_version ?? data?.loaded_model?.version ?? null);
-      const runId =
-        data?.loaded_run_id ??
-        data?.run_id ??
-        data?.current_model_run_id ??
-        (typeof data?.loaded_model === 'object' && data?.loaded_model !== null
-          ? data.loaded_model.run_id ?? null
-          : null);
-      const nextDbHealthy: boolean | null =
-        typeof data?.dependencies?.database?.healthy === 'boolean'
-          ? data.dependencies.database.healthy
-          : typeof data?.db_healthy === 'boolean'
-            ? data.db_healthy
-            : typeof data?.dbHealthy === 'boolean'
-              ? data.dbHealthy
-              : typeof data?.database === 'boolean'
-                ? data.database
-                : null;
+      const model = data?.loaded_model;
+      const database = data?.dependencies?.database;
+      setLoadedModelVersion(model?.model_version ?? null);
+      setLoadedRunId(model?.run_id ?? null);
+      setDbHealthy(typeof database?.healthy === 'boolean' ? database.healthy : null);
 
-      setLoadedModelVersion(modelVersion ? String(modelVersion) : null);
-      setLoadedRunId(runId ? String(runId) : null);
-      setDbHealthy(nextDbHealthy);
-
-      if (res.status === 200) {
-        if (data?.status === 'degraded' || nextDbHealthy === false) {
-          setStatus('degraded');
-        } else {
-          setStatus('operational');
-        }
-      } else if (res.status === 503) {
-        const hasLoadedModel = Boolean(data?.loaded_model?.loaded || modelVersion || runId);
-        if (hasLoadedModel || data?.status === 'unavailable' || nextDbHealthy === false) {
-          setStatus('degraded');
-        } else {
-          setStatus('waking');
-        }
-      } else if (res.status === 502 || res.status === 504) {
+      if (res.ok && data?.status === 'ready' && model?.loaded === true
+          && database?.healthy === true && database?.user_id_column_present === true) {
+        setStatus('operational');
+      } else if ((res.status === 502 || res.status === 503 || res.status === 504) && !data?.service) {
         setStatus('waking');
       } else {
         setStatus('degraded');
       }
-    } catch (err: unknown) {
-      if (!isMountedRef.current) return;
-      if (err instanceof Error && err.name === 'AbortError') {
-        setStatus('waking');
-      } else {
-        setStatus('offline');
-      }
+    } catch {
+      if (!isMountedRef.current || activeControllerRef.current !== controller) return;
+      setLoadedModelVersion(null);
+      setLoadedRunId(null);
+      setDbHealthy(null);
+      setStatus(controller.signal.aborted ? 'waking' : 'offline');
     } finally {
       clearTimeout(timeoutId);
       if (activeControllerRef.current === controller) {
@@ -122,7 +89,7 @@ export function useServiceHealth(): ServiceHealthState {
   useEffect(() => {
     const intervalMs = status === 'waking' ? WAKING_POLL_INTERVAL_MS : POLL_INTERVAL_MS;
     const timerId = setInterval(() => {
-      void checkHealth();
+      if (document.visibilityState === "visible") void checkHealth();
     }, intervalMs);
 
     return () => clearInterval(timerId);

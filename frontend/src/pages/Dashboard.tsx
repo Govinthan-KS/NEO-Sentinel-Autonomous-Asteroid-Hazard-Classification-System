@@ -10,7 +10,7 @@ import { ExportMenu } from '@/components/ui/ExportMenu';
 import { Select } from '@/components/ui/Select';
 import { Switch } from '@/components/ui/Switch';
 import { NumberInput } from '@/components/ui/NumberInput';
-import { showSuccessToast, showWarningToast, handleApiError, showInfoToast } from '@/utils/toast';
+import { showSuccessToast, showWarningToast, showInfoToast } from '@/utils/toast';
 import { RefreshCw, Copy, AlertTriangle, Lock } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import {
@@ -26,10 +26,31 @@ import {
 
 export function Dashboard() {
   const { session } = useAuth();
+  return <DashboardView key={session?.user.id ?? 'guest'} />;
+}
+
+async function loadDashboardSection(path: string, signal: AbortSignal, token?: string) {
+  const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:7860';
+  const response = await fetch(baseUrl + '/dashboard/' + path, {
+    signal,
+    ...(token ? { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' } : {}),
+  });
+  if (!response.ok) return { status: response.status, data: null, stale: false };
+  const data = await response.json();
+  const expectsArray = path !== 'champion' && path !== 'summary';
+  if (expectsArray ? !Array.isArray(data) : !data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('Unexpected dashboard response');
+  }
+  return { status: response.status, data, stale: response.headers.get('X-Telemetry-Stale') === 'true' };
+}
+
+function DashboardView() {
+  const { session } = useAuth();
+  const accessToken = session?.access_token;
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const isRefreshingRef = useRef(false);
+  const activeRequest = useRef<AbortController | null>(null);
 
   const [champion, setChampion] = useState<any>(null);
   const [summary, setSummary] = useState<any>(null);
@@ -60,129 +81,67 @@ export function Dashboard() {
   const [recRows, setRecRows] = useState(10);
 
   const fetchData = useCallback(async (isRefresh = false) => {
-    if (isRefresh && isRefreshingRef.current) {
-      showWarningToast('Action in progress', 'Please wait for the current refresh to finish.');
-      return;
-    }
-    if (isRefresh) {
-      isRefreshingRef.current = true;
-      setRefreshing(true);
-    }
-
+    activeRequest.current?.abort();
+    const controller = new AbortController();
+    activeRequest.current = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]);
+    setRefreshing(isRefresh);
     setError(null);
 
-    try {
-      const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:7860';
-      const headers: HeadersInit = {};
-      if (session?.access_token) {
-        headers['Authorization'] = `Bearer ${session.access_token}`;
-      }
+    const [championResult, leaderboardResult, summaryResult, recentResult, trendsResult] = await Promise.allSettled([
+      loadDashboardSection('champion', signal),
+      loadDashboardSection('leaderboard', signal),
+      loadDashboardSection('summary', signal),
+      accessToken ? loadDashboardSection('recent?limit=50', signal, accessToken) : null,
+      loadDashboardSection('trends', signal),
+    ]);
+    if (controller.signal.aborted) return;
+    const value = (result: typeof championResult) => result.status === 'fulfilled' ? result.value : null;
+    const champ = value(championResult);
+    const lead = value(leaderboardResult);
+    const sum = value(summaryResult);
+    const rec = recentResult.status === 'fulfilled' ? recentResult.value : null;
+    const trend = value(trendsResult);
+    const authRequired = !accessToken || rec?.status === 401 || rec?.status === 403;
 
-      const [champSettled, leadSettled, sumSettled, recSettled, trendSettled] = await Promise.allSettled([
-        fetch(`${baseUrl}/dashboard/champion`, { headers }),
-        fetch(`${baseUrl}/dashboard/leaderboard`, { headers }),
-        fetch(`${baseUrl}/dashboard/summary`, { headers }),
-        fetch(`${baseUrl}/dashboard/recent?limit=50`, { headers }),
-        fetch(`${baseUrl}/dashboard/trends`, { headers })
-      ]);
+    setChampion(champ?.data ?? null);
+    setLeaderboard(lead?.data ?? []);
+    setLeaderboardUnavailable(!lead?.data);
+    setSummary(sum?.data ?? null);
+    setSummaryUnavailable(!sum?.data);
+    setRecent(rec?.data ?? []);
+    setRecentAuthRequired(authRequired);
+    setRecentUnavailable(!authRequired && !rec?.data);
+    setTrends(trend?.data ?? []);
+    setTrendsUnavailable(!trend?.data);
 
-      const settledList = [champSettled, leadSettled, sumSettled, recSettled, trendSettled];
-      if (settledList.every(r => r.status === 'rejected')) {
-        throw new Error('Unable to reach backend telemetry endpoints.');
-      }
-
-      const degraded: string[] = [];
-
-      // 1. Champion
-      if (champSettled.status === 'fulfilled' && champSettled.value.ok) {
-        const champData = await champSettled.value.json();
-        setChampion(champData);
-      } else {
-        setChampion(null);
-        if (champSettled.status === 'rejected' || champSettled.value.status === 503 || !champSettled.value.ok) {
-          degraded.push('Champion');
-        }
-      }
-
-      // 2. Leaderboard
-      if (leadSettled.status === 'fulfilled' && leadSettled.value.ok) {
-        const leadData = await leadSettled.value.json();
-        setLeaderboard(Array.isArray(leadData) ? leadData : []);
-        setLeaderboardUnavailable(false);
-      } else {
-        setLeaderboard([]);
-        setLeaderboardUnavailable(true);
-        degraded.push('Leaderboard');
-      }
-
-      // 3. Summary
-      if (sumSettled.status === 'fulfilled' && sumSettled.value.ok) {
-        const sumData = await sumSettled.value.json();
-        setSummary(sumData);
-        setSummaryUnavailable(false);
-      } else {
-        setSummary(null);
-        setSummaryUnavailable(true);
-        degraded.push('Summary');
-      }
-
-      // 4. Recent (user-scoped history)
-      if (recSettled.status === 'fulfilled') {
-        const recRes = recSettled.value;
-        if (recRes.ok) {
-          const recData = await recRes.json();
-          setRecent(Array.isArray(recData) ? recData : []);
-          setRecentAuthRequired(false);
-          setRecentUnavailable(false);
-        } else if (recRes.status === 401) {
-          setRecent([]);
-          setRecentAuthRequired(true);
-          setRecentUnavailable(false);
-        } else {
-          setRecent([]);
-          setRecentAuthRequired(false);
-          setRecentUnavailable(true);
-          degraded.push('Recent History');
-        }
-      } else {
-        setRecent([]);
-        setRecentAuthRequired(false);
-        setRecentUnavailable(true);
-        degraded.push('Recent History');
-      }
-
-      // 5. Trends
-      if (trendSettled.status === 'fulfilled' && trendSettled.value.ok) {
-        const trendData = await trendSettled.value.json();
-        setTrends(Array.isArray(trendData) ? trendData : []);
-        setTrendsUnavailable(false);
-      } else {
-        setTrends([]);
-        setTrendsUnavailable(true);
-        degraded.push('Trends');
-      }
-
-      setDegradedSections(degraded);
-
-      if (isRefresh) {
-        if (degraded.length === 0) {
-          showSuccessToast('Dashboard Synced', 'Live telemetry and model metrics updated.');
-        } else {
-          showWarningToast('Partial Sync', `Some telemetry endpoints are degraded: ${degraded.join(', ')}.`);
-        }
-      }
-    } catch (err: any) {
-      setError(err.message || 'Error loading dashboard data');
-      handleApiError(err);
-    } finally {
-      setLoading(false);
-      isRefreshingRef.current = false;
-      setRefreshing(false);
+    const degraded = [
+      (!champ?.data || champ.stale) && 'Champion',
+      (!lead?.data || lead.stale) && 'Leaderboard',
+      !sum?.data && 'Summary',
+      !authRequired && !rec?.data && 'Recent History',
+      !trend?.data && 'Trends',
+    ].filter((section): section is string => typeof section === 'string');
+    setDegradedSections(degraded);
+    if ([championResult, leaderboardResult, summaryResult, trendsResult].every(result => result.status === 'rejected')
+        && !rec?.data) {
+      setError('Unable to reach backend telemetry endpoints. Refresh after the service has had time to start.');
     }
-  }, [session?.access_token]);
+    if (isRefresh) {
+      if (degraded.length === 0) {
+        showSuccessToast('Dashboard Synced', 'Live telemetry and model metrics updated.');
+      } else {
+        showWarningToast('Partial Sync', 'Unavailable or stale sections: ' + degraded.join(', '));
+      }
+    }
+    setLoading(false);
+    setRefreshing(false);
+    activeRequest.current = null;
+  }, [accessToken]);
 
   useEffect(() => {
     void fetchData();
+    return () => activeRequest.current?.abort();
   }, [fetchData]);
 
   const copyToClipboard = (text: string, type: string) => {
@@ -305,7 +264,7 @@ export function Dashboard() {
                   Telemetry Degraded / Unavailable
                 </h3>
                 <p className="text-xs text-[#eef3ff]/90 m-0">
-                  Unavailable sections ({degradedSections.join(', ')}) returned a service degradation or error. Healthy sections remain active below.
+                  Unavailable or stale sections: {degradedSections.join(', ')}.
                 </p>
               </div>
             </div>
