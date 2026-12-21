@@ -3,13 +3,24 @@
 import base64
 import json
 import os
+import random
 import re
+import ssl
 import sys
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+_RETRYABLE_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
+_CHAMPION_MAX_ATTEMPTS = 4
+_CHAMPION_ATTEMPT_TIMEOUT_S = 25.0
+_CHAMPION_TOTAL_BUDGET_S = 90.0
+_BACKOFF_BASE_S = 1.0
+_BACKOFF_CAP_S = 10.0
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -17,13 +28,98 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def request_json(url, headers=None):
-    req = Request(url, headers=headers or {})
-    with build_opener(NoRedirect).open(req, timeout=12) as response:
-        body = json.loads(response.read(1024 * 1024))
-    if not isinstance(body, dict):
-        raise ValueError("Expected an upstream JSON object")
-    return body
+def _is_ssl_error(exc):
+    seen = set()
+    cur = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLError):
+            return True
+        if isinstance(cur, URLError) and isinstance(cur.reason, BaseException):
+            if _is_ssl_error(cur.reason):
+                return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _parse_retry_after(header_value):
+    if not header_value:
+        return None
+    raw = str(header_value).strip()
+    if not raw:
+        return None
+    try:
+        seconds = float(raw)
+        return max(0.0, seconds) if seconds >= 0 else None
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, (dt - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _classify_retryable_error(exc):
+    """Return (is_retryable, retry_after_seconds) for an upstream request error."""
+    if _is_ssl_error(exc):
+        return False, None
+    if isinstance(exc, HTTPError):
+        if exc.code in _RETRYABLE_HTTP_CODES:
+            retry_after = _parse_retry_after(exc.headers.get("Retry-After") if exc.headers else None)
+            return True, retry_after
+        return False, None
+    if isinstance(exc, (TimeoutError, ConnectionResetError, ConnectionAbortedError, ConnectionRefusedError, BrokenPipeError)):
+        return True, None
+    if isinstance(exc, URLError):
+        return True, None
+    return False, None
+
+
+def request_json(url, headers=None, *, timeout=12.0, max_attempts=1, total_budget=None):
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be >= 1")
+    deadline = (time.monotonic() + total_budget) if total_budget is not None else None
+    opener = build_opener(NoRedirect)
+
+    for attempt in range(1, max_attempts + 1):
+        attempt_timeout = float(timeout)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Overall request time budget exhausted")
+            attempt_timeout = min(attempt_timeout, remaining)
+
+        req = Request(url, headers=headers or {})
+        try:
+            with opener.open(req, timeout=attempt_timeout) as response:
+                body = json.loads(response.read(1024 * 1024))
+            if not isinstance(body, dict):
+                raise ValueError("Expected an upstream JSON object")
+            return body
+        except BaseException as exc:
+            retryable, retry_after = _classify_retryable_error(exc)
+            if not retryable or attempt >= max_attempts:
+                raise
+            exp_delay = min(_BACKOFF_CAP_S, _BACKOFF_BASE_S * (2 ** (attempt - 1)))
+            delay = random.uniform(exp_delay * 0.5, exp_delay)
+            if retry_after is not None:
+                delay = max(delay, retry_after)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or delay >= remaining:
+                    raise
+            print(
+                f"Transient upstream failure ({type(exc).__name__}); "
+                f"retrying attempt {attempt + 1}/{max_attempts} in {delay:.1f}s.",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
+
+    raise TimeoutError("Request retry loop exhausted")
 
 
 def space_config():
@@ -46,6 +142,9 @@ def champion():
     model = request_json(
         f"https://dagshub.com{uri.path.rstrip('/')}/api/2.0/mlflow/registered-models/alias?{params}",
         {"Authorization": f"Basic {authorization}"},
+        timeout=_CHAMPION_ATTEMPT_TIMEOUT_S,
+        max_attempts=_CHAMPION_MAX_ATTEMPTS,
+        total_budget=_CHAMPION_TOTAL_BUDGET_S,
     )["model_version"]
     version, run_id = str(model["version"]), model["run_id"]
     if not re.fullmatch(r"[1-9]\d*", version) or not re.fullmatch(r"[0-9a-f]{32}", run_id):

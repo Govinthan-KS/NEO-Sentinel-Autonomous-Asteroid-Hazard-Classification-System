@@ -4,6 +4,17 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      expected_model_version:
+        description: Expected MLflow champion model version (exact pin)
+        type: string
+        required: false
+        default: ""
+      expected_model_run:
+        description: Expected MLflow champion run ID (exact pin)
+        type: string
+        required: false
+        default: ""
   workflow_call:
     inputs:
       expected_model_version:
