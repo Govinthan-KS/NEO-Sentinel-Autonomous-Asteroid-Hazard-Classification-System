@@ -1,101 +1,36 @@
-# NEO-Sentinel — Phase 1 Owner Configuration & Rollout Checklist
+# Phase 1 owner rollout checklist
 
-**Created:** `2026-12-21`  
-**Branch Ready Locally:** `phase-1/production-foundation-repair`  
-**Important:** Phase 1 changes have been implemented and verified **locally only**. Zero commits have been pushed, zero secrets modified, zero database migrations executed, and zero services deployed. Complete Sections 1–5 in order before merging to `main`.
+**Status: NO-GO for production until the acceptance gates below pass.** The independent review is on `phase-1/independent-review`. Use the [independent report](PHASE_1_INDEPENDENT_REVIEW.md) for evidence and the [migration runbook](../../db/migrations/README.md) for exact SQL order and recovery.
 
----
+## 1. Before merge or release
 
-## 1. Independent Google Drive Data Preservation (`P0-02`)
+- Confirm the private Google Drive cold backup has been uploaded. Verify the historical ZIP against its SHA-256 sidecar after retrieval. DagsHub remains the primary DVC remote. Preserve the historical cache and all local research and backup files. DVC garbage collection is prohibited.
+- Review the branch against the latest `main`. Require the backend, frontend, PostgreSQL and Docker CI jobs on the actual merge candidate, and configure branch protection for human source changes. GitHub's `data-lineage` branch and its DagsHub mirror receive automated DVC pointers. Allow the pipeline to create and fast-forward that ref without granting bypass on `main`. Existing consumers who need the latest scheduled dataset must pull the pointer from `data-lineage`.
+- Configure the GitHub `production` environment to limit deployments to `main` and use an owner approval gate where available. Keep `HF_ROLLOUT_ENABLED` unset or false until the owner-controlled rollout. Leave `LEGACY_AUTO_PROMOTION_ENABLED` unset or false while the legacy scientific promotion criteria remain unaccepted. Scheduled ingestion and lineage publishing have their own gates.
+- Record the previous known-good Space commit and previous Vercel deployment. Confirm the Hugging Face source is a Docker Space and the Vercel project root is `frontend`. Confirm Vercel's `main` automatic deployment is disabled before the merge. The reviewed Vercel manifest enforces this for `main`.
 
-1. Locate the locally generated archival ZIP and SHA-256 sidecar:
-   - Archive: `backups/NEO-Sentinel_Historical_DVC_GoogleDrive_Backup_2026-12-21.zip` (`1,863,981 bytes`, `478` files)
-   - Sidecar: `backups/NEO-Sentinel_Historical_DVC_GoogleDrive_Backup_2026-12-21.zip.sha256`
-   - Expected SHA-256: `f26005db3a3a7b45b5919db874dca739d7becbb00ca42949d6ad435518bd8da6`
-2. Upload both files to an **owner-controlled Google Drive** folder (private backup storage, zero recurring cost).
-3. Verify the uploaded file checksum matches `f26005db3a3a7b45b5919db874dca739d7becbb00ca42949d6ad435518bd8da6`.
-4. Confirm team operational rule: **NEVER run `dvc gc`** against DagsHub (`84` May–Jul 2026 dataset snapshots exist in DagsHub remote only by MLflow hash reference, outside `main` Git history).
-5. Retain DagsHub (`https://dagshub.com/Govinthan-KS/asteroid-hazard-classifier.dvc`) as the primary DVC remote.
+## 2. Database and service configuration
 
----
+- In the maintenance window, contain the old Space's public prediction-history endpoint before running the schema change. Pausing the old Space is the recovery baseline if no secure release exists.
+- Provision the dedicated database login and privately snapshot production. Apply `0001` then `0002` in the single transaction documented in the migration runbook. Validate row preservation and ACLs. Leave `0003` and its schedule pending written owner approval.
+- Set the Space's `DATABASE_URL` to the Supabase transaction-pooler DSN for `neo_telemetry.<PROJECT_REF>` at port `6543`. Percent-encode the password and use `sslmode=verify-full`. If the project requires a separate CA, use `DATABASE_SSL_ROOT_CERT_PEM` to supply the verified CA bundle. Check hostname and chain verification from the container.
+- Confirm `SUPABASE_URL`, a Supabase asymmetric signing key and `authenticated` access tokens. Set `CORS_ALLOWED_ORIGINS` to the exact staged/production Vercel origins. The reviewed entrypoint ignores forwarded headers. Keep that setting until an enforceable Hugging Face proxy boundary is established. Guests behind a shared proxy share a contact quota.
+- Confirm Space `MLFLOW_TRACKING_URI`, `DAGSHUB_REPO_OWNER`, `DAGSHUB_TOKEN`, `RESEND_API_KEY` and `CONTACT_DESTINATION_EMAIL`. Confirm GitHub Actions `HF_SPACE_ID`, `HF_SPACE_HOST`, `DAGSHUB_REPO_OWNER`, `DAGSHUB_REPO_NAME`, `HUGGINGFACE_TOKEN`, `MLFLOW_TRACKING_URI`, `DAGSHUB_TOKEN` and `NASA_API_KEY`. `DISCORD_WEBHOOK_URL` is optional for monitor alerts. Scope the Hugging Face token to the target Space.
+- Confirm Vercel `VITE_API_BASE_URL`, `VITE_SUPABASE_URL`, the publishable/anon `VITE_SUPABASE_ANON_KEY`, and allowed OAuth return URLs for the staged and production domains.
 
-## 2. Supabase Credentials & Database Migrations (`P0-01`, `P0-03`, `P0-06`)
+## 3. Controlled deployment and acceptance
 
-> **CRITICAL:** Apply migrations in strict numerical order (`0001` -> `0002`, and optionally `0003` only after privacy sign-off). Until `0002` is applied, `GET /dashboard/recent` intentionally fails closed with **HTTP `503 privacy_migration_required`** to guarantee cross-user isolation.
+1. Merge after approval with the HF rollout variable disabled. Confirm CI is green on the landed SHA. Confirm the selected existing registry version and run are owner-approved for legacy serving.
+2. Enable `HF_ROLLOUT_ENABLED=true` and dispatch the deployment workflow on current `main`. Grant the environment approval after checking the selected SHA. Coordinate restarting/resuming the Space with the new build if the Space was paused. The workflow must attest the tested source SHA, the pinned in-memory model version and run, SHAP availability, the ownership schema and healthy DB and registry dependencies.
+3. On the deployed backend, verify a healthy `/ready`, expected aggregate count and valid public leaderboard. Confirm unauthenticated `/dashboard/recent` returns 401, two controlled accounts see only their own new predictions, and neither can read legacy rows. Verify committed telemetry and two-account ownership in Supabase with aggregate-only diagnostics. Check Resend using an authorized test message. Exercise a real cold start during an approved window and verify that liveness comes up before model readiness and the Space recovers.
+4. From a clean checkout of the attested SHA and the linked frontend project, run `vercel pull --yes --environment=production`, `vercel build --prod`, and `vercel deploy --prebuilt --prod --skip-domain`. Test the staged Vercel URL, including Google OAuth, recent history isolation, signed SHAP bars, an unavailable dashboard panel and CSV/XLSX exports. Promote the staged URL with `vercel promote <deployment-url>` once both services pass. Recheck production CORS and OAuth after promotion.
+5. Check that the scheduled monitor reads Hub state without contacting the application. If the Space is already running, the owner may dispatch the monitor with `probe_app` for active dependency checks. Review GitHub failure notifications and optional Discord alerts. Check the first scheduled dataset publication on both `data-lineage` branches.
 
-1. **Rotate / Percent-Encode DB Password (`P0-06`):**
-   - Generate a clean database password or RFC-3986 percent-encode special characters (`?` -> `%3F`, `%` -> `%25`, `@` -> `%40`).
-   - Construct the Supabase **Transaction Pooler** DSN on port **`6543`**:
-     ```text
-     postgresql://postgres.<PROJECT_REF>:<URL_ENCODED_PASSWORD>@aws-1-ap-northeast-2.pooler.supabase.com:6543/postgres?sslmode=require
-     ```
-2. **Dry-Run Migrations First (non-destructive transaction rollback test):**
-   - Using `psql` against your Supabase session/pooler connection (or staging DB):
-     ```bash
-     psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "BEGIN;" \
-       -f db/migrations/0001_initial_predictions_baseline.sql \
-       -f db/migrations/0002_add_user_id_and_rls.sql \
-       -f db/migrations/0003_retention_30d_identifiable_history.sql \
-       -c "ROLLBACK;"
-     ```
-3. **Apply Mandatory Migrations (`0001` + `0002`):**
-   ```bash
-   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/0001_initial_predictions_baseline.sql
-   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/0002_add_user_id_and_rls.sql
-   ```
-   - Verify via queries in [`db/migrations/README.md`](../../db/migrations/README.md): confirm `public.predictions` has `14` columns, `6` indexes, `RLS = true`, `2` authenticated RLS policies, and existing legacy `70` rows remain `user_id IS NULL`.
-4. **Owner Privacy Decision — Optional `0003` 30-Day Retention Schedule (`P0-03`):**
-   - [db/migrations/0003_retention_30d_identifiable_history.sql](../../db/migrations/0003_retention_30d_identifiable_history.sql) creates `public.purge_expired_identifiable_predictions(retention_days integer DEFAULT 30)` which deletes only rows with `user_id IS NOT NULL` older than `30` days (leaving anonymous legacy rows intact).
-   - Decide whether to apply `0003` and enable daily `pg_cron` execution (uncomment the `cron.schedule(...)` block in Supabase SQL Editor if approved; check if `pg_cron` extension is enabled in your Supabase project first).
-   - **Rollback paths ready if needed:** [`db/migrations/rollback/0003_rollback.sql`](../../db/migrations/rollback/0003_rollback.sql) and [`db/migrations/rollback/0002_rollback.sql`](../../db/migrations/rollback/0002_rollback.sql).
+## 4. Rollback and recovery
 
----
+- Disable `HF_ROLLOUT_ENABLED` and `LEGACY_AUTO_PROMOTION_ENABLED` to stop new rollout and promotion attempts. Investigate the reviewed workflow's release metadata and previous Space commit. A failed deployment attestation leaves the production gate closed.
+- Restore a previously privacy-safe backend by publishing a reviewed forward release and attesting its source and pinned model. If the first secure release fails and there is no privacy-safe fallback, keep the Space paused. An older backend that exposes shared recent history is unsuitable for rollback.
+- Reassign Vercel production to a previously verified deployment if it remains API-compatible, or keep it staged while recovering the backend. Preserve the ownership schema during application recovery. Use the SQL containment and optional retention rollback in the [migration runbook](../../db/migrations/README.md) only under the owner's approval.
+- A Git, DagsHub mirror or lineage ref race stops the workflow. DVC blobs already uploaded remain in DagsHub. Reconcile diverged lineage refs without rewriting either history. A retry must start from current `main` and pass its gates.
 
-## 3. Hugging Face Spaces Repository Secrets (`BLK-02`, `P0-01`, `P1-07`)
-
-Update **Settings -> Variables and Secrets** in the backend Hugging Face Space before deploying:
-
-| Secret / Variable | Required Value / Guidance |
-|---|---|
-| `DATABASE_URL` | Updated Transaction Pooler port **`6543`** DSN with RFC-3986 encoded password and `?sslmode=require`. |
-| `SUPABASE_URL` | `https://<PROJECT_REF>.supabase.co` (**now enforced at boot by `docker/entrypoint.sh`**). |
-| `CORS_ALLOWED_ORIGINS` | Comma-separated exact origins, e.g. `https://<your-vercel-app>.vercel.app,http://localhost:5173`. Do **not** leave `*` in production. |
-| `TRUST_PROXY_HEADERS` | Set to `true` behind Hugging Face Space reverse proxy so rate-limiting identifies distinct client IPs rather than collapsing to one proxy IP. |
-| `TRUSTED_PROXY_COUNT` | Set to `1` (adjust only if additional proxy hops sit in front of HF Spaces). |
-| `DAGSHUB_USER_NAME` / `DAGSHUB_REPO_OWNER` / `DAGSHUB_REPO_NAME` / `DAGSHUB_TOKEN` | Existing DagsHub / MLflow tracking credentials. |
-| `MLFLOW_TRACKING_URI` | `https://dagshub.com/Govinthan-KS/asteroid-hazard-classifier.mlflow` |
-| `RESEND_API_KEY` & `CONTACT_DESTINATION_EMAIL` | Existing Resend contact form delivery secrets. |
-| `NASA_API_KEY` | Existing NASA NeoWs API key (used by retraining workflow). |
-
----
-
-## 4. GitHub Actions Variables, Secrets & Local Cleanup (`BLK-03`, `BLK-04`, `P1-03`)
-
-1. **GitHub Repository Variables (Settings -> Secrets and variables -> Actions -> Variables):**
-   - `HF_SPACE_HOST`: Exact backend hostname (without scheme), e.g. `govinthan-ks-asteroid-hazard-classifier.hf.space` (required by `.github/workflows/deploy.yml` post-deploy `/ready` + `/health/dependencies` check and `.github/workflows/health-monitor.yml`).
-2. **GitHub Repository Secrets (Verify Existing + Optional Alerting):**
-   - Confirm `HF_TOKEN` (used by `deploy.yml` sync to HF Spaces) and `NASA_API_KEY` / `DAGSHUB_TOKEN` (used by `retrain.yml`).
-   - Optional (zero cost): Add `DISCORD_WEBHOOK_URL` if you want `.github/workflows/health-monitor.yml` to send alerts when `/ready` or `/health/dependencies` degrades.
-3. **Vercel Frontend Environment Variables:**
-   - Confirm `VITE_API_BASE_URL` points to `https://<HF_SPACE_HOST>` (no trailing slash).
-   - Confirm `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` match your Supabase project.
-4. **Local Hygiene:**
-   - Remove or rotate expired `GITHUB_TOKEN` in your local `.env`.
-   - Delete gitignored diagnostic dump `supabase_logs.csv` in repo root once review is finished.
-
----
-
-## 5. Review, Merge & Post-Rollout Verification
-
-1. Review the local diff: `git diff main..phase-1/production-foundation-repair`
-2. Open PR / merge `phase-1/production-foundation-repair` -> `main` (ONLY after completing Sections 1–4).
-3. Confirm GitHub Actions `CI` (`ci.yml`) runs and passes before `Deploy to Hugging Face Spaces` (`deploy.yml`) triggers.
-4. Verify live endpoints after deploy completes:
-   - `GET https://<HF_SPACE_HOST>/health` -> HTTP `200`, `{"status": "ok"}`.
-   - `GET https://<HF_SPACE_HOST>/ready` -> HTTP `200`, `status: "ready"`, `loaded_model.loaded: true`, `loaded_model.model_version`, `loaded_model.run_id`, `dependencies.database.healthy: true`.
-   - `GET https://<HF_SPACE_HOST>/health/dependencies` -> HTTP `200`.
-   - `GET https://<HF_SPACE_HOST>/dashboard/summary` -> `total_predictions >= 70`.
-   - `GET https://<HF_SPACE_HOST>/dashboard/recent` (unauthenticated) -> HTTP `401 Unauthorized`.
-5. Sign in via Google OAuth on the live Vercel frontend:
-   - Run one test prediction on `/predict` -> verify single inference request (`?include_explanation=true`), SHAP bar signs/labels/units match output, and raw Isolation Forest score renders cleanly.
-   - Open `/dashboard` -> verify summary telemetry increments `+1`, recent table shows **only your signed-in account's new prediction** (none of the 70 legacy unattributed rows or other users' predictions), and `.xlsx` / `.csv` export downloads cleanly.
+[Vercel staged production deployment](https://vercel.com/docs/cli/deploying-from-cli) · [Hugging Face runtime states](https://huggingface.co/docs/huggingface_hub/main/package_reference/space_runtime)

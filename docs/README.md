@@ -2,7 +2,7 @@
 
 **Platform Identity Target:** *NEO-Sentinel | Autonomous Asteroid Risk Intelligence & Monitoring Platform*  
 **Last Updated:** `2026-12-21`  
-**Active Engineering Phase:** **Phase 1 Implementation Complete Locally (`phase-1/production-foundation-repair`)** → Ready for Owner Configuration & Rollout Approval  
+**Active Engineering Phase:** Phase 1 independent corrections completed locally. Production acceptance gates remain open.
 **Research Program Status:** **FROZEN** (`Stages 1–5` + Final Scientific Verification complete & checksum-verified; zero modifications in Phase 1)
 
 > **Single-Index Governance Rule:** This file is the **sole master documentation index** for NEO-Sentinel. The single active risk register is [`docs/RISK_REGISTER.md`](RISK_REGISTER.md). Historical/superseded audits and execution plans live under `docs/archive/`.
@@ -13,8 +13,8 @@
 
 | Document | Role |
 |---|---|
-| [PHASE_1_COMPLETION_REPORT.md](phase1/PHASE_1_COMPLETION_REPORT.md) | **Canonical Phase 1 completion report:** implemented security, Supabase telemetry, FastAPI reliability, frontend UX, dead-code cleanup, CI/CD gates, exact test/build/checksum outputs, changed-file inventory, and unresolved external blockers. |
-| [OWNER_CONFIG_CHECKLIST.md](phase1/OWNER_CONFIG_CHECKLIST.md) | **Step-by-step owner rollout checklist:** Google Drive backup upload (`NEO-Sentinel_Historical_DVC_GoogleDrive_Backup_2026-12-21.zip`), Supabase password/port `6543` cutover, SQL migration dry-run & apply (`0001`–`0003` + rollbacks), HF Spaces secrets, GitHub `HF_SPACE_HOST` & Vercel checks. |
+| [PHASE_1_INDEPENDENT_REVIEW.md](phase1/PHASE_1_INDEPENDENT_REVIEW.md) | Independent audit, corrections, verification evidence and production verdict. |
+| [OWNER_CONFIG_CHECKLIST.md](phase1/OWNER_CONFIG_CHECKLIST.md) | Canonical owner acceptance, deployment and recovery sequence. |
 | [RISK_REGISTER.md](RISK_REGISTER.md) | **Single active Risk & Blocker Register:** reconciled post-Phase 1 (`P0`–`P3` + external rollout blockers). |
 | [db/migrations/README.md](../db/migrations/README.md) | **Database migration runbook:** forward migrations `0001`–`0003`, verification queries, and rollback SQL under `db/migrations/rollback/`. |
 
@@ -45,6 +45,7 @@ The conference-paper research program (`Arch 3` Physics-Gated Mondrian Selective
 ## 4. Archived Superseded Audits & Plans (`docs/archive/`)
 
 Preserved read-only for historical traceability; do **not** treat archived files as active status:
+- [Original Phase 1 implementation report](archive/phase1_initial/PHASE_1_COMPLETION_REPORT.md) preserves the initial agent claims.
 - [`docs/archive/phase0_plans/PHASE_1_IMPLEMENTATION_PLAN.md`](archive/phase0_plans/PHASE_1_IMPLEMENTATION_PLAN.md) — Pre-implementation Phase 1 blueprint (executed with approved architectural updates in Phase 1).
 - [`docs/archive/phase0_plans/RISK_REGISTER_phase0.md`](archive/phase0_plans/RISK_REGISTER_phase0.md) — Pre-Phase-1 risk snapshot, superseded by [docs/RISK_REGISTER.md](RISK_REGISTER.md).
 - [`docs/archive/audit_2026-12-14/README.md`](archive/audit_2026-12-14/README.md) — Pre-recovery December 14 technical audit reports.
