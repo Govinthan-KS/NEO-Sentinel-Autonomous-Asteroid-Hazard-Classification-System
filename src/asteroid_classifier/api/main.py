@@ -62,8 +62,9 @@ def _configure_mlflow() -> None:
     if owner and token:
         os.environ["MLFLOW_TRACKING_USERNAME"] = owner
         os.environ["MLFLOW_TRACKING_PASSWORD"] = token
-    os.environ.setdefault("MLFLOW_HTTP_REQUEST_TIMEOUT", "8")
-    os.environ.setdefault("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
+    os.environ.setdefault("MLFLOW_HTTP_REQUEST_TIMEOUT", "15")
+    os.environ.setdefault("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "2")
+    os.environ.setdefault("MLFLOW_HTTP_REQUEST_BACKOFF_FACTOR", "1")
     os.environ.setdefault("MLFLOW_ARTIFACT_UPLOAD_DOWNLOAD_TIMEOUT", "30")
     mlflow.set_tracking_uri(tracking_uri)
 
@@ -143,8 +144,16 @@ async def log_requests(request: Request, call_next):
         response = _sanitized_error(request_id, exc)
     response.headers["X-Request-ID"] = request_id
     route = getattr(request.scope.get("route"), "path", "<unmatched>")
-    if route in {"/predict", "/explain", "/dashboard/recent", "/ready", "/health/dependencies"}:
-        response.headers["Cache-Control"] = "no-store"
+    if route in {
+        "/predict",
+        "/explain",
+        "/dashboard/recent",
+        "/dashboard/my/summary",
+        "/dashboard/my/trends",
+        "/ready",
+        "/health/dependencies",
+    }:
+        response.headers.setdefault("Cache-Control", "no-store")
     logger.info(f"[{request_id}] {route} {time.monotonic() - started:.4f}s -> {response.status_code}")
     return response
 
@@ -172,7 +181,7 @@ app.add_middleware(
     allow_origins=get_allowed_cors_origins(),
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
-    expose_headers=["X-Request-ID", "X-Telemetry-Stale"],
+    expose_headers=["X-Request-ID", "X-Telemetry-Stale", "X-Telemetry-Updated-At"],
 )
 
 app.include_router(router)

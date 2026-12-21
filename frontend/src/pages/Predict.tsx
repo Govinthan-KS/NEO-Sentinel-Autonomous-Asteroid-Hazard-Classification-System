@@ -41,6 +41,7 @@ export function Predict() {
   const [prediction, setPrediction] = useState<{
     isHazardous: boolean;
     confidence: number;
+    phaProbability: number;
     isAnomaly: boolean | null;
     anomalyScore: number | null;
   } | null>(null);
@@ -48,9 +49,9 @@ export function Predict() {
   const [baseValue, setBaseValue] = useState<number | null>(null);
   const [outputSpace, setOutputSpace] = useState<string | null>(null);
 
-  const handleRunClassification = async () => {
+  const handleRunPrediction = async () => {
     if (loading) {
-      showWarningToast('Action in progress', 'Please wait for the current task to finish.');
+      showWarningToast('Action in progress', 'Please wait for the current prediction to finish.');
       return;
     }
     setLoading(true);
@@ -112,9 +113,18 @@ export function Predict() {
 
       const predictData = await predictRes.json();
 
+      // Use explicit pha_probability when provided by backend, otherwise derive from binary confidence.
+      const resolvedPhaProbability =
+        typeof predictData.pha_probability === 'number'
+          ? predictData.pha_probability
+          : predictData.is_hazardous
+            ? predictData.confidence
+            : 1 - predictData.confidence;
+
       setPrediction({
         isHazardous: predictData.is_hazardous,
         confidence: predictData.confidence,
+        phaProbability: resolvedPhaProbability,
         isAnomaly: predictData.is_anomaly,
         anomalyScore: predictData.anomaly_score
       });
@@ -123,7 +133,8 @@ export function Predict() {
         setExplanations(
           predictData.explanations.map((e: any) => ({
             name: e.feature_name ?? e.name,
-            value: e.shap_contribution ?? e.value
+            value: e.shap_contribution ?? e.value,
+            rawValue: typeof e.feature_value === 'number' ? e.feature_value : undefined,
           }))
         );
       }
@@ -131,15 +142,17 @@ export function Predict() {
       setOutputSpace(typeof predictData.output_space === 'string' ? predictData.output_space : null);
 
       showSuccessToast(
-        'Classification Complete',
-        Array.isArray(predictData.explanations) ? 'Prediction and SHAP explanation available.' : 'Prediction available. SHAP is temporarily unavailable.'
+        'Prediction Complete',
+        Array.isArray(predictData.explanations)
+          ? 'PHA classification and SHAP explanation ready.'
+          : 'PHA classification ready. SHAP explanation is temporarily unavailable.'
       );
     } catch (err: any) {
       if (err?.name === 'AbortError' || [502, 503, 504].includes(err?.status)) {
         setColdStartWaking(true);
         setError(
           err?.name === 'AbortError'
-            ? 'Inference request timed out while the backend may be waking from a cold start.'
+            ? 'Prediction request timed out while the backend may be waking from a cold start.'
             : err.message
         );
       } else {
@@ -159,24 +172,26 @@ export function Predict() {
 
       <main className="flex-grow relative z-10 max-w-[1320px] mx-auto w-full px-6 md:px-10 py-11 pb-[100px]">
         <div className="mb-8">
-          <div className="font-mono text-[11px] tracking-[0.14em] text-muted uppercase mb-2">Prediction + Explanation</div>
-          <h1 className="text-[30px] font-bold m-0">Classify an Asteroid</h1>
+          <div className="font-mono text-[11px] tracking-[0.14em] text-muted uppercase mb-2">
+            PHA Classification · Prediction &amp; SHAP Explanation
+          </div>
+          <h1 className="text-[30px] font-bold m-0">Run an Asteroid Prediction</h1>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-[400px_1fr] gap-6 items-start">
 
           {/* Telemetry Input Form */}
           <GlassCard className="p-7 lg:sticky lg:top-[100px]">
-            <div className="mb-6 p-4 rounded-xl bg-[rgba(163,230,53,0.08)] border border-[rgba(163,230,53,0.3)] shadow-[0_0_20px_rgba(163,230,53,0.05)]">
+            <div className="mb-6 p-4 rounded-xl bg-[rgba(90,200,250,0.08)] border border-[rgba(90,200,250,0.3)] shadow-[0_0_20px_rgba(90,200,250,0.05)]">
               <h4 className="text-[#eef3ff] text-[15px] font-bold mb-2 flex items-center gap-2">
-                <span className="w-1.5 h-1.5 rounded-full bg-accent-lime shadow-[0_0_8px_var(--accent-lime)]"></span>
+                <span className="w-1.5 h-1.5 rounded-full bg-primary shadow-[0_0_8px_var(--primary)]"></span>
                 Input Constraints
               </h4>
               <ul className="text-[#c7d3ee] text-[13px] font-mono flex flex-col gap-1.5">
-                <li>• Magnitude (H): 0.01 to 49.99</li>
+                <li>• Absolute Magnitude (H): 0.01 to 49.99</li>
                 <li>• Diameter: 0.001 to 1,000 km</li>
                 <li>• Velocity: 0 to 300,000 km/h</li>
-                <li>• Miss Dist: &ge; 0 km</li>
+                <li>• Miss Distance: &ge; 0 km</li>
               </ul>
             </div>
 
@@ -249,7 +264,7 @@ export function Predict() {
               </label>
 
               <button
-                onClick={handleRunClassification}
+                onClick={handleRunPrediction}
                 className={`mt-2 min-h-[44px] p-3.5 rounded-xl flex items-center justify-center gap-2 bg-gradient-to-br from-[rgba(90,200,250,0.25)] to-[rgba(163,230,53,0.18)] border border-[rgba(150,190,255,0.4)] shadow-[0_0_24px_rgba(90,200,250,0.15)] text-text-primary font-bold text-sm hover:scale-[1.02] active:scale-[0.98] transition-all ${loading ? 'opacity-50 cursor-wait pointer-events-auto' : ''}`}
               >
                 {loading && (
@@ -258,7 +273,7 @@ export function Predict() {
                     <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
                   </svg>
                 )}
-                {loading ? 'Running Classification...' : 'Run Classification'}
+                {loading ? 'Running Prediction...' : 'Run Prediction'}
               </button>
             </div>
           </GlassCard>
@@ -280,7 +295,7 @@ export function Predict() {
                 </div>
                 <button
                   type="button"
-                  onClick={handleRunClassification}
+                  onClick={handleRunPrediction}
                   className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-[rgba(255,180,84,0.18)] border border-[rgba(255,180,84,0.45)] text-xs font-mono font-semibold text-anomaly-amber hover:bg-[rgba(255,180,84,0.28)] transition-colors shrink-0"
                 >
                   <RefreshCw size={14} /> Retry
@@ -290,15 +305,15 @@ export function Predict() {
 
             {error && !coldStartWaking && (
               <GlassCard className="p-6 border-hazard-red/50 bg-hazard-red/10 text-hazard-red">
-                <h3 className="font-bold mb-1">Classification Failed</h3>
+                <h3 className="font-bold mb-1">Prediction Failed</h3>
                 <p className="text-sm opacity-90">{error}</p>
               </GlassCard>
             )}
 
             {!prediction && !loading && !error && (
-              <div className="flex flex-col items-center justify-center h-[420px] rounded-[20px] border border-dashed border-[rgba(150,190,255,0.16)] text-muted gap-3">
+              <div className="flex flex-col items-center justify-center h-[420px] rounded-[20px] border border-dashed border-[rgba(150,190,255,0.16)] text-muted gap-3 px-6 text-center">
                 <svg width="36" height="36" viewBox="0 0 40 40"><circle cx="20" cy="20" r="16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeDasharray="4 3" opacity="0.6"/><ellipse cx="20" cy="20" rx="16" ry="6.5" fill="none" stroke="currentColor" strokeWidth="1.2" opacity="0.4" transform="rotate(-24 20 20)"/></svg>
-                <span className="font-mono text-[13px]">Awaiting input — run a classification to see the verdict and SHAP breakdown</span>
+                <span className="font-mono text-[13px]">Awaiting input — run a prediction to inspect the PHA classification outcome, outlier signal, and SHAP breakdown</span>
               </div>
             )}
 
@@ -312,42 +327,56 @@ export function Predict() {
 
             {prediction && !loading && (
               <>
-                {/* Verdict Card */}
+                {/* PHA Classification Outcome Card */}
                 <div
                   className="p-6 sm:p-[30px] rounded-[20px] border shadow-[0_0_40px_rgba(0,0,0,0.1)] flex flex-col sm:flex-row items-center justify-between gap-6 sm:gap-[30px] text-center sm:text-left transition-colors"
                   style={{
-                    backgroundColor: prediction.isHazardous ? 'rgba(255,84,112,0.09)' : 'rgba(163,230,53,0.07)',
-                    borderColor: prediction.isHazardous ? 'rgba(255,84,112,0.35)' : 'rgba(163,230,53,0.3)',
-                    boxShadow: prediction.isHazardous ? '0 0 40px rgba(255,84,112,0.12)' : '0 0 40px rgba(163,230,53,0.1)'
+                    backgroundColor: prediction.isHazardous ? 'rgba(255,84,112,0.09)' : 'rgba(90,200,250,0.08)',
+                    borderColor: prediction.isHazardous ? 'rgba(255,84,112,0.35)' : 'rgba(90,200,250,0.32)',
+                    boxShadow: prediction.isHazardous ? '0 0 40px rgba(255,84,112,0.12)' : '0 0 40px rgba(90,200,250,0.1)'
                   }}
                 >
                   <div>
                     <div
                       className="font-mono text-[11px] tracking-[0.14em] uppercase mb-2.5"
-                      style={{ color: prediction.isHazardous ? 'var(--hazard-red)' : 'var(--accent-lime)' }}
+                      style={{ color: prediction.isHazardous ? 'var(--hazard-red)' : 'var(--primary-bright)' }}
                     >
-                      Classification Result
+                      PHA Classification Outcome
                     </div>
-                    <div className="text-[26px] sm:text-[30px] font-bold text-text-primary mb-2">
-                      {prediction.isHazardous ? 'PREDICTED POTENTIALLY HAZARDOUS' : 'PREDICTED NON-HAZARDOUS'}
+                    <div className="text-[26px] sm:text-[30px] font-bold text-text-primary mb-2" data-testid="prediction-outcome">
+                      {prediction.isHazardous ? 'Predicted PHA' : 'Predicted non-PHA'}
                     </div>
-                    <div className="text-sm text-[#c7d3ee] mb-1.5">
-                      Confidence <span className="font-mono font-semibold" style={{ color: prediction.isHazardous ? 'var(--hazard-red)' : 'var(--accent-lime)' }}>{Math.round(prediction.confidence * 100)}%</span>
+                    <div className="flex flex-wrap justify-center sm:justify-start gap-x-5 gap-y-1.5 text-sm text-[#c7d3ee] mb-2">
+                      <span>
+                        Model Score P(PHA):{' '}
+                        <span
+                          className="font-mono font-semibold"
+                          style={{ color: prediction.isHazardous ? 'var(--hazard-red)' : 'var(--primary-bright)' }}
+                        >
+                          {(prediction.phaProbability * 100).toFixed(1)}%
+                        </span>
+                      </span>
+                      <span>
+                        Classification Confidence:{' '}
+                        <span className="font-mono font-semibold text-[#eef3ff]">
+                          {(prediction.confidence * 100).toFixed(1)}%
+                        </span>
+                      </span>
                     </div>
-                    <p className="text-[11px] text-[#8fa3c8] font-mono m-0">
-                      Classification confidence reflects model output — not Earth-impact probability.
+                    <p className="text-[11px] text-[#8fa3c8] font-mono m-0 leading-relaxed">
+                      Uncalibrated legacy model score for NASA&apos;s PHA designation — not a calibrated probability and not an Earth-impact probability.
                     </p>
                   </div>
                   <AnimatedGauge
                     value={prediction.confidence}
                     size={120}
                     strokeWidth={10}
-                    color={prediction.isHazardous ? "var(--hazard-red)" : "var(--accent-lime)"}
+                    color={prediction.isHazardous ? "var(--hazard-red)" : "var(--primary)"}
                   />
                 </div>
 
-                {/* Anomaly Card */}
-                <div className="px-[26px] py-[22px] rounded-2xl bg-[rgba(120,170,255,0.05)] border border-[rgba(150,190,255,0.12)] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                {/* Independent Anomaly Detection Card */}
+                <div className="px-[26px] py-[22px] rounded-2xl bg-[rgba(120,170,255,0.05)] border border-[rgba(150,190,255,0.14)] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div className="flex items-center gap-3.5">
                     <span
                       className="w-2.5 h-2.5 rounded-full shrink-0"
@@ -356,20 +385,22 @@ export function Predict() {
                         boxShadow: `0 0 10px ${prediction.isAnomaly ? 'var(--anomaly-amber)' : 'var(--primary)'}`
                       }}
                     ></span>
-                    <span className="text-sm font-semibold text-text-primary">
-                      {prediction.isAnomaly ? 'Anomaly Detected' : 'Nominal Profile'}
-                    </span>
-                    <span className="text-xs text-[#c7d3ee] hidden sm:inline">
-                      — independent Isolation Forest outlier signal
-                    </span>
+                    <div>
+                      <div className="text-[10px] font-mono uppercase tracking-wider text-[#7c93bc]">
+                        Separate Unsupervised Anomaly Detection (Isolation Forest)
+                      </div>
+                      <div className="text-sm font-semibold text-text-primary">
+                        {prediction.isAnomaly ? 'Outlier Profile Flagged' : 'Within Nominal Training Profile'}
+                      </div>
+                    </div>
                   </div>
                   <div className="font-mono text-[13px] text-[#c7d3ee] flex items-center gap-2">
                     {prediction.anomalyScore != null ? (
                       <>
                         <span>
-                          score: <span className="text-white font-bold">{prediction.anomalyScore.toFixed(4)}</span>
+                          raw score: <span className="text-white font-bold">{prediction.anomalyScore.toFixed(4)}</span>
                         </span>
-                        <span className="text-[11px] text-[#8fa3c8]">(lower score = stronger outlier)</span>
+                        <span className="text-[11px] text-[#8fa3c8]">(&lt; 0 flags outlier; independent of PHA label)</span>
                       </>
                     ) : 'N/A'}
                   </div>
@@ -379,10 +410,12 @@ export function Predict() {
                 <GlassCard className="p-7">
                   <div className="flex flex-wrap items-baseline justify-between gap-2 mb-1.5">
                     <h3 className="text-base font-bold m-0 text-[#eef3ff]">SHAP Feature Contributions</h3>
-                    <span className="font-mono text-[11px] text-[#c7d3ee]">← toward non-hazardous · toward hazardous →</span>
+                    <span className="font-mono text-[11px] text-[#c7d3ee]">
+                      <span className="text-primary-bright">← Predicted non-PHA</span> · <span className="text-hazard-red">Predicted PHA →</span>
+                    </span>
                   </div>
-                  <p className="text-[13px] text-[#c7d3ee] m-0 mb-6">
-                    Positive SHAP contributions push the prediction toward a POTENTIALLY HAZARDOUS verdict; negative contributions push it toward a NON-HAZARDOUS verdict.
+                  <p className="text-[13px] text-[#c7d3ee] m-0 mb-5">
+                    Signed per-feature contributions to the model&apos;s PHA class output. Positive (red) bars increase P(PHA); negative (blue) bars decrease P(PHA).
                   </p>
 
                   {explanations && (
@@ -390,6 +423,7 @@ export function Predict() {
                       features={[...explanations].sort((a, b) => Math.abs(b.value) - Math.abs(a.value))}
                       baseValue={baseValue}
                       outputSpace={outputSpace}
+                      actualPhaProbability={prediction.phaProbability}
                     />
                   )}
                 </GlassCard>

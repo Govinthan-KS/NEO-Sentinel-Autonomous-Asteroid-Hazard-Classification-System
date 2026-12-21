@@ -3,19 +3,66 @@ import { motion } from "framer-motion";
 export interface ShapFeature {
   name: string;
   value: number;
+  rawValue?: number;
 }
 
 interface ShapBarsProps {
   features: ShapFeature[];
   baseValue?: number | null;
   outputSpace?: string | null;
+  actualPhaProbability?: number | null;
 }
 
-export function ShapBars({ features, baseValue, outputSpace }: ShapBarsProps) {
-  const displayFeatures = features.map((f) => ({
-    name: f.name.replace(/^(num__|cat__)/, ""),
-    value: f.value,
-  }));
+const FEATURE_LABELS: Record<string, string> = {
+  absolute_magnitude_h: "Absolute Magnitude (H)",
+  estimated_diameter_min_km: "Estimated Diameter Min (km)",
+  estimated_diameter_max_km: "Estimated Diameter Max (km)",
+  relative_velocity_kmph: "Relative Velocity (km/h)",
+  miss_distance_km: "Miss Distance (km)",
+  orbiting_body_Earth: "Orbiting Body: Earth",
+};
+
+function formatShapFeatureName(rawName: string): string {
+  const cleaned = rawName.replace(/^(num__|cat__)/, "");
+  if (FEATURE_LABELS[cleaned]) {
+    return FEATURE_LABELS[cleaned];
+  }
+  if (cleaned.startsWith("orbiting_body_")) {
+    return `Orbiting Body: ${cleaned.replace("orbiting_body_", "")}`;
+  }
+  return cleaned
+    .split("_")
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
+function formatSigned(val: number, digits = 3): string {
+  if (Math.abs(val) < 0.0005 && digits === 3) {
+    return "0.000";
+  }
+  return `${val > 0 ? "+" : ""}${val.toFixed(digits)}`;
+}
+
+// Each diverging half reserves 72% for bars (36% of total axis width) and 28%
+// outside the bar tip so numerical labels always sit cleanly at the outer ends.
+const MAX_BAR_HALF_PERCENT = 72;
+
+export function ShapBars({
+  features,
+  baseValue,
+  outputSpace,
+  actualPhaProbability,
+}: ShapBarsProps) {
+  const displayFeatures = features.map((f) => {
+    const cleaned = f.name.replace(/^(num__|cat__)/, "");
+    return {
+      rawName: cleaned,
+      label: formatShapFeatureName(f.name),
+      value: f.value,
+      rawValue: f.rawValue,
+    };
+  });
 
   const rawMax = Math.max(
     0.05,
@@ -25,124 +72,200 @@ export function ShapBars({ features, baseValue, outputSpace }: ShapBarsProps) {
   const halfScale = scaleMax / 2;
   const decimals = scaleMax >= 1 ? 1 : 2;
   const formatTick = (val: number) => val.toFixed(decimals);
-  const spaceLabel = outputSpace ? outputSpace.replace(/_/g, " ") : "SHAP contribution";
+
+  const normalizedSpace = (outputSpace || "").toLowerCase();
+  const isProbabilitySpace = normalizedSpace === "probability";
+  const spaceLabel = outputSpace
+    ? outputSpace.replace(/_/g, " ")
+    : "SHAP contribution";
+
+  const shapSum = displayFeatures.reduce((sum, item) => sum + item.value, 0);
+  const reconstructed = baseValue != null ? baseValue + shapSum : null;
+  const additivityDelta =
+    isProbabilitySpace && reconstructed != null && actualPhaProbability != null
+      ? Math.abs(reconstructed - actualPhaProbability)
+      : null;
 
   return (
-    <div className="w-full relative py-2">
+    <div className="w-full relative py-2" data-testid="shap-bars">
+      {/* Baseline, sum, and additivity verification header */}
       {(baseValue != null || outputSpace) && (
-        <div className="flex flex-wrap items-center justify-between gap-2 mb-4 px-1 text-[11px] font-mono text-[#8fa3c8]">
-          {baseValue != null && (
-            <span>
-              Base value:{" "}
-              <span className="text-[#eef3ff] font-semibold">
-                {baseValue.toFixed(4)}
+        <div
+          className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-5 p-3.5 rounded-xl bg-[rgba(120,170,255,0.05)] border border-[rgba(150,190,255,0.14)] text-[11px] font-mono text-[#8fa3c8]"
+          data-testid="shap-summary"
+        >
+          <div>
+            <div className="uppercase tracking-wider text-[10px] text-[#7c93bc] mb-0.5">
+              {isProbabilitySpace ? "Baseline P(PHA)" : "Base Value"}
+            </div>
+            <div className="text-[#eef3ff] font-semibold text-xs">
+              {baseValue != null
+                ? isProbabilitySpace
+                  ? `${baseValue.toFixed(4)} (${(baseValue * 100).toFixed(1)}%)`
+                  : baseValue.toFixed(4)
+                : "—"}
+            </div>
+          </div>
+
+          <div>
+            <div className="uppercase tracking-wider text-[10px] text-[#7c93bc] mb-0.5">
+              Sum of SHAP Contributions
+            </div>
+            <div
+              className="font-semibold text-xs"
+              style={{
+                color: shapSum > 0 ? "var(--hazard-red)" : "var(--primary)",
+              }}
+            >
+              {formatSigned(shapSum, 4)}
+            </div>
+          </div>
+
+          <div>
+            <div className="uppercase tracking-wider text-[10px] text-[#7c93bc] mb-0.5">
+              {isProbabilitySpace
+                ? "Reconstructed P(PHA)"
+                : `Reconstructed (${spaceLabel})`}
+            </div>
+            <div className="text-[#eef3ff] font-semibold text-xs flex flex-wrap items-center gap-2">
+              <span>
+                {reconstructed != null
+                  ? isProbabilitySpace
+                    ? `${reconstructed.toFixed(4)} (${(reconstructed * 100).toFixed(1)}%)`
+                    : reconstructed.toFixed(4)
+                  : "—"}
               </span>
-            </span>
-          )}
-          {outputSpace && (
-            <span>
-              Output space:{" "}
-              <span className="text-primary-bright font-semibold">
-                {spaceLabel}
-              </span>
-            </span>
-          )}
+              {additivityDelta != null && (
+                <span
+                  data-testid="shap-additivity-badge"
+                  className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                    additivityDelta < 0.001
+                      ? "bg-[rgba(90,200,250,0.12)] border-[rgba(90,200,250,0.35)] text-primary-bright"
+                      : "bg-[rgba(255,180,84,0.14)] border-[rgba(255,180,84,0.35)] text-anomaly-amber"
+                  }`}
+                >
+                  {additivityDelta < 0.001
+                    ? "Exact additivity"
+                    : `Δ=${additivityDelta.toFixed(4)}`}
+                </span>
+              )}
+            </div>
+          </div>
         </div>
       )}
 
+      {/* Diverging Horizontal Bar Chart */}
       <div className="relative">
-        <div className="flex flex-col gap-3 relative z-10">
+        <div className="flex flex-col gap-3.5 relative z-10">
           {displayFeatures.map((feature, i) => {
-            const isHazardousPush = feature.value > 0;
+            const isPositivePush = feature.value > 0;
             const widthPercent = Math.min(
-              (Math.abs(feature.value) / scaleMax) * 90,
-              90
+              (Math.abs(feature.value) / scaleMax) * MAX_BAR_HALF_PERCENT,
+              MAX_BAR_HALF_PERCENT
             );
-            const barColor = isHazardousPush
+            // Restored original palette: red/pink for PHA push (> 0), blue/cyan for non-PHA push (<= 0).
+            const barColor = isPositivePush
               ? "var(--hazard-red)"
-              : "var(--accent-lime)";
-            const formattedValue = `${feature.value > 0 ? "+" : ""}${feature.value.toFixed(3)}`;
+              : "var(--primary)";
+            const formattedValue = formatSigned(feature.value, 3);
 
             return (
               <div
-                key={feature.name}
+                key={feature.rawName}
                 className="flex items-center w-full relative min-h-7 gap-3"
+                data-testid={`shap-row-${feature.rawName}`}
               >
-                {/* Fixed-width left label column (rendered once) */}
-                <div className="w-44 sm:w-52 shrink-0 text-right">
+                {/* Fixed-width human-readable left label column */}
+                <div className="w-44 sm:w-56 shrink-0 text-right">
                   <span
-                    className="text-[13px] font-mono font-medium text-[#eef3ff] truncate block"
-                    title={feature.name}
+                    className="text-[12px] sm:text-[13px] font-medium text-[#eef3ff] truncate block"
+                    title={
+                      feature.rawValue != null
+                        ? `${feature.label} (input: ${feature.rawValue})`
+                        : feature.label
+                    }
                   >
-                    {feature.name}
+                    {feature.label}
                   </span>
                 </div>
 
                 {/* Centered diverging bar axis column */}
                 <div className="flex-1 relative flex items-center h-7 min-w-0">
-                  {/* Row grid lines aligned to axis */}
+                  {/* Row grid lines aligned to ticks (14%, 32%, 50%, 68%, 86%) */}
                   <div className="absolute inset-0 pointer-events-none">
-                    <div className="absolute inset-y-0 left-[5%] w-px border-l border-dashed border-[rgba(150,190,255,0.06)]" />
-                    <div className="absolute inset-y-0 left-[27.5%] w-px border-l border-dashed border-[rgba(150,190,255,0.06)]" />
-                    <div className="absolute inset-y-0 left-[50%] w-px bg-[rgba(150,190,255,0.22)]" />
-                    <div className="absolute inset-y-0 left-[72.5%] w-px border-l border-dashed border-[rgba(150,190,255,0.06)]" />
-                    <div className="absolute inset-y-0 left-[95%] w-px border-l border-dashed border-[rgba(150,190,255,0.06)]" />
+                    <div className="absolute inset-y-0 left-[14%] w-px border-l border-dashed border-[rgba(150,190,255,0.07)]" />
+                    <div className="absolute inset-y-0 left-[32%] w-px border-l border-dashed border-[rgba(150,190,255,0.07)]" />
+                    <div className="absolute inset-y-0 left-[50%] w-px bg-[rgba(150,190,255,0.28)]" />
+                    <div className="absolute inset-y-0 left-[68%] w-px border-l border-dashed border-[rgba(150,190,255,0.07)]" />
+                    <div className="absolute inset-y-0 left-[86%] w-px border-l border-dashed border-[rgba(150,190,255,0.07)]" />
                   </div>
 
-                  {/* Left half: <= 0 pushes toward Non-Hazardous */}
-                  <div className="flex-1 flex justify-end items-center pr-1 min-w-0 relative z-10">
-                    {!isHazardousPush ? (
-                      <motion.div
-                        className="h-2.5 rounded-l-sm"
-                        style={{
-                          backgroundColor: barColor,
-                          filter: `drop-shadow(0 0 6px ${barColor})`,
-                        }}
-                        initial={{ width: 0 }}
-                        animate={{ width: `${widthPercent}%` }}
-                        transition={{
-                          delay: i * 0.08,
-                          duration: 0.45,
-                          ease: "easeOut",
-                        }}
-                      />
-                    ) : (
-                      <span
-                        className="text-xs font-mono font-bold opacity-90 shrink-0 pr-1.5"
-                        style={{ color: barColor }}
-                      >
-                        {formattedValue}
-                      </span>
+                  {/* Left half: <= 0 pushes toward Predicted non-PHA (label sits at outer left bar end) */}
+                  <div className="w-1/2 flex justify-end items-center pr-0.5 min-w-0 relative z-10 gap-1.5">
+                    {!isPositivePush && (
+                      <>
+                        <span
+                          data-shap-value-for={feature.rawName}
+                          data-shap-side="left"
+                          className="text-[11px] font-mono font-semibold shrink-0 whitespace-nowrap"
+                          style={{ color: barColor }}
+                        >
+                          {formattedValue}
+                        </span>
+                        <motion.div
+                          data-shap-bar-for={feature.rawName}
+                          data-shap-direction="negative"
+                          className="h-3 rounded-l-sm shrink-0"
+                          style={{
+                            backgroundColor: barColor,
+                            boxShadow: `0 0 10px rgba(90, 200, 250, 0.35)`,
+                            minWidth: Math.abs(feature.value) > 0 ? "2px" : "0px",
+                          }}
+                          initial={{ width: 0 }}
+                          animate={{ width: `${widthPercent}%` }}
+                          transition={{
+                            delay: i * 0.06,
+                            duration: 0.4,
+                            ease: "easeOut",
+                          }}
+                        />
+                      </>
                     )}
                   </div>
 
-                  {/* Center axis line spacer */}
-                  <div className="w-px h-full bg-[rgba(150,190,255,0.28)] shrink-0 z-20" />
+                  {/* Center zero-axis line */}
+                  <div className="w-px h-full bg-[rgba(150,190,255,0.38)] shrink-0 z-20" />
 
-                  {/* Right half: > 0 pushes toward Hazardous */}
-                  <div className="flex-1 flex justify-start items-center pl-1 min-w-0 relative z-10">
-                    {isHazardousPush ? (
-                      <motion.div
-                        className="h-2.5 rounded-r-sm"
-                        style={{
-                          backgroundColor: barColor,
-                          filter: `drop-shadow(0 0 6px ${barColor})`,
-                        }}
-                        initial={{ width: 0 }}
-                        animate={{ width: `${widthPercent}%` }}
-                        transition={{
-                          delay: i * 0.08,
-                          duration: 0.45,
-                          ease: "easeOut",
-                        }}
-                      />
-                    ) : (
-                      <span
-                        className="text-xs font-mono font-bold opacity-90 shrink-0 pl-1.5"
-                        style={{ color: barColor }}
-                      >
-                        {formattedValue}
-                      </span>
+                  {/* Right half: > 0 pushes toward Predicted PHA (label sits at outer right bar end) */}
+                  <div className="w-1/2 flex justify-start items-center pl-0.5 min-w-0 relative z-10 gap-1.5">
+                    {isPositivePush && (
+                      <>
+                        <motion.div
+                          data-shap-bar-for={feature.rawName}
+                          data-shap-direction="positive"
+                          className="h-3 rounded-r-sm shrink-0"
+                          style={{
+                            backgroundColor: barColor,
+                            boxShadow: `0 0 10px rgba(255, 84, 112, 0.35)`,
+                            minWidth: "2px",
+                          }}
+                          initial={{ width: 0 }}
+                          animate={{ width: `${widthPercent}%` }}
+                          transition={{
+                            delay: i * 0.06,
+                            duration: 0.4,
+                            ease: "easeOut",
+                          }}
+                        />
+                        <span
+                          data-shap-value-for={feature.rawName}
+                          data-shap-side="right"
+                          className="text-[11px] font-mono font-semibold shrink-0 whitespace-nowrap"
+                          style={{ color: barColor }}
+                        >
+                          {formattedValue}
+                        </span>
+                      </>
                     )}
                   </div>
                 </div>
@@ -151,36 +274,38 @@ export function ShapBars({ features, baseValue, outputSpace }: ShapBarsProps) {
           })}
         </div>
 
-        {/* X-Axis Scale aligned to the diverging bar axis column */}
+        {/* Shared zero-centered X-Axis Scale aligned to exact 14% / 32% / 50% / 68% / 86% bar coordinates */}
         <div className="flex items-start gap-3 mt-4">
-          <div className="w-44 sm:w-52 shrink-0" />
+          <div className="w-44 sm:w-56 shrink-0" />
           <div className="flex-1 min-w-0">
-            <div className="relative h-6 border-t border-[rgba(150,190,255,0.15)] text-[11px] font-mono text-[#8fa3c8] font-medium">
-              <div className="absolute left-[5%] -translate-x-1/2 mt-2">
+            <div className="relative h-6 border-t border-[rgba(150,190,255,0.18)] text-[11px] font-mono text-[#8fa3c8] font-medium">
+              <div className="absolute left-[14%] -translate-x-1/2 mt-2">
                 -{formatTick(scaleMax)}
               </div>
-              <div className="absolute left-[27.5%] -translate-x-1/2 mt-2">
+              <div className="absolute left-[32%] -translate-x-1/2 mt-2">
                 -{formatTick(halfScale)}
               </div>
               <div className="absolute left-[50%] -translate-x-1/2 mt-2 text-white">
                 0
               </div>
-              <div className="absolute left-[72.5%] -translate-x-1/2 mt-2">
+              <div className="absolute left-[68%] -translate-x-1/2 mt-2">
                 +{formatTick(halfScale)}
               </div>
-              <div className="absolute left-[95%] -translate-x-1/2 mt-2">
+              <div className="absolute left-[86%] -translate-x-1/2 mt-2">
                 +{formatTick(scaleMax)}
               </div>
 
               {/* Tick marks */}
-              <div className="absolute left-[5%] top-[-1px] w-px h-2 bg-[rgba(150,190,255,0.3)]" />
-              <div className="absolute left-[27.5%] top-[-1px] w-px h-2 bg-[rgba(150,190,255,0.3)]" />
-              <div className="absolute left-[50%] top-[-1px] w-px h-2.5 bg-[rgba(150,190,255,0.5)]" />
-              <div className="absolute left-[72.5%] top-[-1px] w-px h-2 bg-[rgba(150,190,255,0.3)]" />
-              <div className="absolute left-[95%] top-[-1px] w-px h-2 bg-[rgba(150,190,255,0.3)]" />
+              <div className="absolute left-[14%] top-[-1px] w-px h-2 bg-[rgba(150,190,255,0.3)]" />
+              <div className="absolute left-[32%] top-[-1px] w-px h-2 bg-[rgba(150,190,255,0.3)]" />
+              <div className="absolute left-[50%] top-[-1px] w-px h-2.5 bg-[rgba(150,190,255,0.55)]" />
+              <div className="absolute left-[68%] top-[-1px] w-px h-2 bg-[rgba(150,190,255,0.3)]" />
+              <div className="absolute left-[86%] top-[-1px] w-px h-2 bg-[rgba(150,190,255,0.3)]" />
             </div>
-            <div className="text-center mt-2 text-[10px] font-mono uppercase tracking-wider text-[#5c6f94]">
-              {spaceLabel}
+            <div className="flex flex-wrap items-center justify-between gap-2 mt-2.5 text-[10px] font-mono uppercase tracking-wider text-[#7c93bc]">
+              <span className="text-primary-bright">← Toward Predicted non-PHA</span>
+              <span>Output space: {spaceLabel}</span>
+              <span className="text-hazard-red">Toward Predicted PHA →</span>
             </div>
           </div>
         </div>

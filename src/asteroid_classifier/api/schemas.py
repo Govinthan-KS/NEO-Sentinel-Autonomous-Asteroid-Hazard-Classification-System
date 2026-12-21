@@ -28,8 +28,14 @@ class FeatureContribution(BaseModel):
 
 
 class PredictionResponse(BaseModel):
-    is_hazardous: bool = Field(..., description="Hazardous classification")
+    is_hazardous: bool = Field(..., description="Predicted PHA classification outcome")
     confidence: float = Field(..., ge=0, le=1, description="Predicted class confidence score")
+    pha_probability: float | None = Field(
+        default=None,
+        ge=0,
+        le=1,
+        description="Uncalibrated model score for the PHA class P(PHA) (not an Earth-impact probability)",
+    )
     is_anomaly: bool | None = Field(default=None, description="Flagged as statistical anomaly")
     anomaly_score: float | None = Field(
         default=None, description="Isolation Forest decision score (lower indicates stronger outlier)"
@@ -121,6 +127,16 @@ class DashboardSummaryResponse(BaseModel):
     hazard_rate: float
     anomaly_rate: float
     current_model_run_id: str | None
+
+
+class PersonalSummaryResponse(BaseModel):
+    total_predictions: int
+    predicted_pha_count: int
+    hazard_rate: float
+    anomaly_count: int
+    anomaly_rate: float
+    last_prediction_at: str | None = None
+    current_model_run_id: str | None = None
 
 
 class RecentPrediction(BaseModel):

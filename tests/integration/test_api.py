@@ -304,6 +304,8 @@ def test_consolidated_predict_and_explain_single_inference_plus_concurrency():
         assert body["model_version"] == "18"
         assert body["output_space"] == "log_odds"
         assert body["base_value"] == -0.5
+        assert body["pha_probability"] == pytest.approx(0.18)
+        assert body["confidence"] == pytest.approx(0.82)
         by_name = {x["feature_name"]: x["feature_value"] for x in body["explanations"]}
         # Raw feature values must be returned, NOT scaled Z-scores (-1.5)
         assert by_name["num__absolute_magnitude_h"] == DUMMY_FEATURES["absolute_magnitude_h"]
@@ -375,3 +377,192 @@ def test_cors_allowlist_parser(monkeypatch):
     origins = get_allowed_cors_origins()
     assert origins == ["https://neo.vercel.app", "http://localhost:5173"]
     assert "*" not in origins
+
+
+def test_personal_summary_and_trends_ownership_isolation():
+    db = _InMemoryPredDB(has_user_id=True)
+    app.state.predictor = _make_fake_predictor()
+    client = TestClient(app)
+
+    # Unauthenticated requests rejected
+    assert client.get("/dashboard/my/summary").status_code in (401, 403)
+    assert client.get("/dashboard/my/trends?days=30").status_code in (401, 403)
+
+    @contextmanager
+    def fake_conn():
+        conn = MagicMock()
+        cur = MagicMock()
+
+        def exec_sql(sql, params=None):
+            s = " ".join(sql.split())
+            if "MAX(created_at)" in s and "WHERE user_id = %s" in s:
+                (uid,) = params
+                matched = [r for r in db.rows if r["user_id"] == uid]
+                total = len(matched)
+                hazards = sum(1 for r in matched if r["is_hazardous"])
+                anoms = sum(1 for r in matched if r["is_anomaly"])
+                anom_total = sum(1 for r in matched if r["is_anomaly"] is not None)
+                last_ts = max((r["created_at"] for r in matched), default=None)
+                cur.fetchone.return_value = (total, hazards, anoms, anom_total, last_ts)
+            elif "date_trunc('day'" in s and "WHERE user_id = %s" in s:
+                uid, _days = params
+                matched = [r for r in db.rows if r["user_id"] == uid]
+                by_day = {}
+                for r in matched:
+                    day = r["created_at"].replace(hour=0, minute=0, second=0, microsecond=0)
+                    bucket = by_day.setdefault(day, [0, 0, 0])
+                    bucket[0] += 1
+                    bucket[1] += int(bool(r["is_hazardous"]))
+                    bucket[2] += int(bool(r["is_anomaly"]))
+                cur.fetchall.return_value = [
+                    (day, counts[0], counts[1], counts[2])
+                    for day, counts in sorted(by_day.items())
+                ]
+
+        cur.execute.side_effect = exec_sql
+        conn.cursor.return_value.__enter__.return_value = cur
+        yield conn
+
+    with patch("asteroid_classifier.api.dashboard_routes.get_db_connection", fake_conn), patch(
+        "asteroid_classifier.api.dashboard_routes.is_user_id_column_present",
+        side_effect=lambda conn: db.has_user_id,
+    ):
+        # User A gets only User A's 1 non-PHA, non-anomaly prediction (never User B or legacy NULL)
+        app.dependency_overrides[get_current_user] = lambda: {"user_id": "user-a"}
+        s_a = client.get("/dashboard/my/summary")
+        assert s_a.status_code == 200
+        assert "private" in s_a.headers.get("cache-control", "")
+        body_a = s_a.json()
+        assert body_a["total_predictions"] == 1
+        assert body_a["predicted_pha_count"] == 0
+        assert body_a["hazard_rate"] == 0.0
+        assert body_a["anomaly_count"] == 0
+
+        t_a = client.get("/dashboard/my/trends?days=30")
+        assert t_a.status_code == 200
+        assert t_a.json() == [{"date": "2026-12-20", "total": 1, "hazardous": 0, "anomalies": 0}]
+
+        # User B gets only User B's 1 PHA, anomaly prediction
+        app.dependency_overrides[get_current_user] = lambda: {"user_id": "user-b"}
+        s_b = client.get("/dashboard/my/summary")
+        assert s_b.status_code == 200
+        body_b = s_b.json()
+        assert body_b["total_predictions"] == 1
+        assert body_b["predicted_pha_count"] == 1
+        assert body_b["hazard_rate"] == 1.0
+        assert body_b["anomaly_count"] == 1
+
+        # New user C with zero predictions gets valid empty personal analytics (NOT legacy rows)
+        app.dependency_overrides[get_current_user] = lambda: {"user_id": "user-c"}
+        s_c = client.get("/dashboard/my/summary")
+        assert s_c.status_code == 200
+        assert s_c.json()["total_predictions"] == 0
+        assert client.get("/dashboard/my/trends?days=7").json() == []
+
+        # Missing migration 0002 -> fail closed 503
+        db.has_user_id = False
+        assert client.get("/dashboard/my/summary").status_code == 503
+        assert client.get("/dashboard/my/trends?days=30").status_code == 503
+
+
+def test_mlflow_cache_updated_at_stale_fallback_and_bounded_refresh():
+    client = TestClient(app)
+    app.state.predictor = _make_fake_predictor()
+
+    with patch("asteroid_classifier.api.dashboard_routes.MlflowClient") as mock_cls:
+        inst = mock_cls.return_value
+        mv = MagicMock(version="18", run_id="run_v18")
+        inst.get_model_version_by_alias.return_value = mv
+        inst.get_run.return_value = MagicMock(
+            info=MagicMock(run_name="RF-v18", start_time=1700000000000),
+            data=MagicMock(metrics={"test_recall": 1.0, "test_f1": 1.0, "test_roc_auc": 1.0}, params={"data_dvc_hash": "abc"}),
+        )
+        inst.get_experiment_by_name.return_value = None
+
+        r1 = client.get("/dashboard/champion")
+        assert r1.status_code == 200
+        assert r1.headers.get("x-telemetry-stale") == "false"
+        assert r1.headers.get("x-telemetry-updated-at")
+
+        # Rapid ?refresh=true within cooldown must NOT hammer MLflow
+        r2 = client.get("/dashboard/champion?refresh=true")
+        assert r2.status_code == 200
+        assert inst.get_model_version_by_alias.call_count == 1
+
+    # Age cache beyond TTL and simulate upstream failure -> returns stale cached value with header
+    with _mlflow_cache._lock:
+        ts, updated_at, val = _mlflow_cache._store["champion"]
+        _mlflow_cache._store["champion"] = (ts - 400.0, updated_at, val)
+
+    with patch("asteroid_classifier.api.dashboard_routes.MlflowClient", side_effect=RuntimeError("dagshub timeout")):
+        r_stale = client.get("/dashboard/champion")
+        assert r_stale.status_code == 200
+        assert r_stale.headers.get("x-telemetry-stale") == "true"
+        assert r_stale.headers.get("x-telemetry-updated-at") == updated_at
+        assert r_stale.json()["serving_matches_registry"] is None
+
+
+def test_rf_shap_probability_additivity():
+    """Verify RandomForest probability-space SHAP contributions reconstruct exact P(PHA)."""
+    from sklearn.compose import ColumnTransformer
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import OneHotEncoder, StandardScaler
+    import shap
+    import threading
+
+    rng = np.random.default_rng(42)
+    X_rows = []
+    y = []
+    for i in range(40):
+        is_pha = int(i % 4 == 0)
+        X_rows.append(
+            {
+                "absolute_magnitude_h": 19.0 + rng.normal(0, 0.5) if is_pha else 24.0 + rng.normal(0, 0.5),
+                "estimated_diameter_min_km": 0.4 if is_pha else 0.04,
+                "estimated_diameter_max_km": 0.8 if is_pha else 0.09,
+                "relative_velocity_kmph": 45000.0 if is_pha else 20000.0,
+                "miss_distance_km": 2000000.0 if is_pha else 15000000.0,
+                "orbiting_body": "Earth",
+            }
+        )
+        y.append(is_pha)
+    import pandas as pd
+
+    df = pd.DataFrame(X_rows)
+    pre = ColumnTransformer(
+        [
+            (
+                "num",
+                StandardScaler(),
+                [
+                    "absolute_magnitude_h",
+                    "estimated_diameter_min_km",
+                    "estimated_diameter_max_km",
+                    "relative_velocity_kmph",
+                    "miss_distance_km",
+                ],
+            ),
+            ("cat", OneHotEncoder(handle_unknown="ignore"), ["orbiting_body"]),
+        ]
+    )
+    clf = RandomForestClassifier(n_estimators=10, random_state=42)
+    pipe = Pipeline([("preprocessor", pre), ("classifier", clf)]).fit(df, y)
+
+    pred = AsteroidPredictor.__new__(AsteroidPredictor)
+    pred.logger = MagicMock()
+    pred.model_uri = "models:/test@champion"
+    pred.run_id = "run_rf"
+    pred.model_version = "18"
+    pred.anomaly_detector = None
+    pred.output_space = "probability"
+    pred._inference_lock = threading.Lock()
+    pred.model = MagicMock(_model_impl=MagicMock(sklearn_model=pipe))
+    pred.explainer = shap.TreeExplainer(clf)
+
+    res = pred.predict_and_explain(DUMMY_FEATURES)
+    assert res.pha_probability is not None
+    assert res.base_value is not None
+    assert res.explanations is not None
+    reconstructed = res.base_value + sum(item["shap_contribution"] for item in res.explanations)
+    assert reconstructed == pytest.approx(res.pha_probability, abs=1e-5)
