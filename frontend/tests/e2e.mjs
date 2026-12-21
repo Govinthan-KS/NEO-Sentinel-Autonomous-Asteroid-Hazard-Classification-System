@@ -2,14 +2,32 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright';
 
-// Start Vite with VITE_SUPABASE_URL=https://phase1-test.supabase.co,
+// Run against the built production bundle (`vite preview`) built with:
+// VITE_SUPABASE_URL=https://phase1-test.supabase.co,
 // VITE_SUPABASE_ANON_KEY=test-only-anon-key, VITE_API_BASE_URL=http://localhost:7860.
-const app = process.env.PHASE1_BROWSER_URL || 'http://127.0.0.1:5173';
+const app = process.env.PHASE1_BROWSER_URL || 'http://127.0.0.1:4173';
 const browser = await chromium.launch();
 try {
   const guest = await browser.newPage();
+  const guestErrors = [];
+  guest.on('pageerror', err => guestErrors.push(String(err)));
   let guestHistoryRequests = 0;
   await mockApi(guest, () => { guestHistoryRequests++; });
+
+  // Verify initial Home route renders visibly immediately even when backend /ready returns 503
+  await guest.goto(app + '/', { waitUntil: 'networkidle' });
+  await guest.getByRole('heading', { name: /Real-time hazard classification/i }).waitFor();
+  const homeDiag = await guest.evaluate(() => {
+    const root = document.getElementById('root');
+    const wrapper = root?.querySelector(':scope > div');
+    return {
+      rootLen: root?.innerHTML?.length || 0,
+      opacity: wrapper ? getComputedStyle(wrapper).opacity : null,
+    };
+  });
+  assert.ok(homeDiag.rootLen > 1000, 'Expected mounted React root on /');
+  assert.equal(homeDiag.opacity, '1', 'Expected initial / route visible at opacity 1');
+
   await guest.goto(app + '/dashboard');
   await guest.getByText('Sign in to view your private prediction history.').waitFor();
   await guest.getByText('7,001', { exact: true }).waitFor();
@@ -18,10 +36,13 @@ try {
   await guest.goto(app + '/predict');
   await guest.waitForURL('**/login');
   await guest.getByText('Continue with Google', { exact: true }).waitFor();
+  assert.deepEqual(guestErrors, [], 'Expected zero uncaught page errors in guest session');
   await guest.close();
-  console.log('PASS public aggregates, isolated panel failure and guest route protection');
+  console.log('PASS production bundle visibility, unavailable-backend resilience, public aggregates and guest protection');
 
   const member = await browser.newPage();
+  const memberErrors = [];
+  member.on('pageerror', err => memberErrors.push(String(err)));
   await member.route('https://phase1-test.supabase.co/**', route => route.fulfill({ json: {} }));
   await member.addInitScript(() => {
     localStorage.setItem('sb-phase1-test-auth-token', JSON.stringify({
@@ -49,6 +70,7 @@ try {
     assert.equal(file.suggestedFilename(), 'predictions_export.' + type.toLowerCase());
     check(await readFile(await file.path()));
   }
+  assert.deepEqual(memberErrors, [], 'Expected zero uncaught page errors in authenticated session');
   console.log('PASS authenticated history, CSV formula neutralization and XLSX export');
 } finally {
   await browser.close();

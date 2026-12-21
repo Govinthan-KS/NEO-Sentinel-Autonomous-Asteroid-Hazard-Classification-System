@@ -12,6 +12,7 @@ import { Navbar } from './components/layout/Navbar';
 import { Footer } from './components/layout/Footer';
 import { AnimatedBackground } from './components/layout/AnimatedBackground';
 import { GlassCard } from './components/ui/GlassCard';
+import { ErrorBoundary } from './components/ui/ErrorBoundary';
 
 import { ProtectedRoute } from './components/auth/ProtectedRoute';
 import { AuthProvider } from './context/AuthContext';
@@ -22,7 +23,7 @@ function AnimatedRoutes() {
   const location = useLocation();
 
   return (
-    <AnimatePresence mode="wait">
+    <AnimatePresence mode="wait" initial={false}>
       <Routes location={location} key={location.pathname}>
         <Route 
           path="/" 
@@ -148,31 +149,33 @@ import { Toaster } from 'sonner';
 
 function App() {
   return (
-    <AuthProvider>
-      <Router>
-        <Toaster 
-          position="top-right" 
-          duration={4000}
-          closeButton
-          toastOptions={{
-            style: {
-              background: 'rgba(238, 242, 246, 0.85)',
-              backdropFilter: 'blur(12px)',
-              border: '1px solid rgba(255, 255, 255, 0.5)',
-              color: '#0f172a',
-              boxShadow: '0 8px 32px rgba(0,0,0,0.2), inset 0 0 0 1px rgba(255,255,255,0.2)',
-            },
-            classNames: {
-              toast: 'group !rounded-xl !p-4 !pr-10',
-              title: '!text-[14px] !font-bold',
-              description: '!text-[#475569] !text-[13px]',
-              closeButton: '!absolute !left-auto !right-1.5 !top-1.5 !bg-transparent !border-none !text-[#64748b] hover:!bg-[rgba(0,0,0,0.06)] hover:!text-[#0f172a] !transition-all !w-7 !h-7 flex items-center justify-center !rounded-md',
-            },
-          }}
-        />
-        <AnimatedRoutes />
-      </Router>
-    </AuthProvider>
+    <ErrorBoundary>
+      <AuthProvider>
+        <Router>
+          <Toaster 
+            position="top-right" 
+            duration={4000}
+            closeButton
+            toastOptions={{
+              style: {
+                background: 'rgba(238, 242, 246, 0.85)',
+                backdropFilter: 'blur(12px)',
+                border: '1px solid rgba(255, 255, 255, 0.5)',
+                color: '#0f172a',
+                boxShadow: '0 8px 32px rgba(0,0,0,0.2), inset 0 0 0 1px rgba(255,255,255,0.2)',
+              },
+              classNames: {
+                toast: 'group !rounded-xl !p-4 !pr-10',
+                title: '!text-[14px] !font-bold',
+                description: '!text-[#475569] !text-[13px]',
+                closeButton: '!absolute !left-auto !right-1.5 !top-1.5 !bg-transparent !border-none !text-[#64748b] hover:!bg-[rgba(0,0,0,0.06)] hover:!text-[#0f172a] !transition-all !w-7 !h-7 flex items-center justify-center !rounded-md',
+              },
+            }}
+          />
+          <AnimatedRoutes />
+        </Router>
+      </AuthProvider>
+    </ErrorBoundary>
   );
 }
 
