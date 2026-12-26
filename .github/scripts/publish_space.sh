@@ -13,7 +13,7 @@ EOF
 chmod 700 "$askpass"
 export GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
 remote="https://huggingface.co/spaces/$HF_SPACE_ID"
-git fetch --no-tags "$remote" refs/heads/main
+git -c fetch.negotiationAlgorithm=noop fetch --no-tags "$remote" refs/heads/main
 previous=$(git rev-parse FETCH_HEAD)
 git add -- docker/release.json
 tree=$(git write-tree)
