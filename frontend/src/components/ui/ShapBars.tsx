@@ -145,7 +145,7 @@ export function ShapBars({
                   }`}
                 >
                   {additivityDelta < 0.001
-                    ? "Exact additivity"
+                    ? "Additivity verified"
                     : `Δ=${additivityDelta.toFixed(4)}`}
                 </span>
               )}

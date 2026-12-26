@@ -195,7 +195,7 @@ try {
   await member.goto(app + '/predict');
   await member.getByRole('button', { name: 'Run Prediction' }).click();
   await member.getByTestId('prediction-outcome').filter({ hasText: 'Predicted PHA' }).waitFor({ timeout: 8000 });
-  await member.getByTestId('shap-additivity-badge').filter({ hasText: 'Exact additivity' }).waitFor();
+  await member.getByTestId('shap-additivity-badge').filter({ hasText: 'Additivity verified' }).waitFor();
 
   // Wait for framer-motion bar animation to settle
   await member.waitForTimeout(600);
