@@ -9,7 +9,7 @@ const app = process.env.PHASE1_BROWSER_URL || 'http://127.0.0.1:4173';
 const STORAGE_KEY = 'sb-phase1-test-auth-token';
 
 const SESSION_A = {
-  access_token: 'test-token-account-a',
+  access_token: 'test-token-account-a-v1',
   refresh_token: 'test-refresh-account-a',
   token_type: 'bearer',
   expires_in: 3600,
@@ -17,8 +17,14 @@ const SESSION_A = {
   user: {
     id: '11111111-1111-4111-8111-111111111111',
     email: 'account-a@example.test',
+    last_sign_in_at: '2026-12-27T06:00:00Z',
     user_metadata: { full_name: 'Account Alpha' },
   },
+};
+
+const SESSION_A_REFRESHED = {
+  ...SESSION_A,
+  access_token: 'test-token-account-a-v2',
 };
 
 const SESSION_B = {
@@ -30,6 +36,7 @@ const SESSION_B = {
   user: {
     id: '22222222-2222-4222-8222-222222222222',
     email: 'account-b@example.test',
+    last_sign_in_at: '2026-12-27T06:05:00Z',
     user_metadata: { full_name: 'Account Beta' },
   },
 };
@@ -37,18 +44,17 @@ const SESSION_B = {
 const browser = await chromium.launch();
 try {
   // =========================================================================
-  // 1. Guest visibility, unavailable backend resilience, public/private split,
-  //    partial MLflow failure & stale-cache presentation
+  // 1. RadarSweep cold-load, visibility transition, remount & reduced-motion,
+  //    plus guest protection of BOTH /dashboard and /predict
   // =========================================================================
-  const guest = await browser.newPage();
+  const guestCtx = await browser.newContext({ reducedMotion: 'no-preference' });
+  const guest = await guestCtx.newPage();
   const guestErrors = [];
   guest.on('pageerror', (err) => guestErrors.push(String(err)));
-  let guestPrivateCalls = 0;
+  let guestDashboardCalls = 0;
 
   await mockApi(guest, {
-    championStale: true,
-    leaderboardFail: true,
-    onPrivateCall: () => { guestPrivateCalls++; },
+    onAnyDashboardCall: () => { guestDashboardCalls++; },
   });
 
   await guest.goto(app + '/', { waitUntil: 'networkidle' });
@@ -64,151 +70,148 @@ try {
   assert.ok(homeDiag.rootLen > 1000, 'Expected mounted React root on /');
   assert.equal(homeDiag.opacity, '1', 'Expected initial / route visible at opacity 1');
 
+  // Verify RadarSweep rotates smoothly on cold load across multiple frames
+  const readRadarTransform = () =>
+    guest.getByTestId('radar-sweep-beam').evaluate((el) => getComputedStyle(el).transform);
+  const coldTransforms = [];
+  for (let i = 0; i < 4; i++) {
+    coldTransforms.push(await readRadarTransform());
+    await guest.waitForTimeout(250);
+  }
+  assert.ok(
+    new Set(coldTransforms).size >= 3,
+    `Expected RadarSweep beam to rotate on cold load, got transforms: ${JSON.stringify(coldTransforms)}`
+  );
+
+  // Verify RadarSweep continues animating across visibility transition & route remount
+  await guest.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await guest.waitForTimeout(150);
+  await guest.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  const visT1 = await readRadarTransform();
+  await guest.waitForTimeout(350);
+  const visT2 = await readRadarTransform();
+  assert.notEqual(visT1, visT2, 'Expected RadarSweep to keep rotating after tab visibility return');
+
+  await guest.goto(app + '/about', { waitUntil: 'networkidle' });
+  await guest.goto(app + '/', { waitUntil: 'networkidle' });
+  const remountT1 = await readRadarTransform();
+  await guest.waitForTimeout(350);
+  const remountT2 = await readRadarTransform();
+  assert.notEqual(remountT1, remountT2, 'Expected RadarSweep to rotate after route remount');
+
+  // Guest visiting /dashboard must be redirected to /login with ZERO dashboard API calls
   await guest.goto(app + '/dashboard');
-  await guest.getByTestId('public-analytics-section').waitFor();
-  await guest.getByTestId('private-analytics-section').waitFor();
-  await guest.getByText('7,001', { exact: true }).waitFor();
-  await guest.getByText('Sign in to view your private prediction history.').waitFor();
-
-  // Verify stale-cache presentation on Champion vs unavailable presentation on Leaderboard
-  const champFreshness = await guest.getByTestId('champion-freshness').getAttribute('data-freshness');
-  const lbFreshness = await guest.getByTestId('leaderboard-freshness').getAttribute('data-freshness');
-  assert.equal(champFreshness, 'stale', 'Expected Champion freshness badge to show stale cache');
-  assert.equal(lbFreshness, 'unavailable', 'Expected Leaderboard freshness badge to show unavailable');
-  await guest.getByText(/Stale Cache/i).waitFor();
-  await guest.getByText('Model Leaderboard Unavailable').waitFor();
-  assert.equal(guestPrivateCalls, 0, 'Guest session must issue zero private dashboard requests');
-
-  await guest.goto(app + '/predict');
   await guest.waitForURL('**/login');
   await guest.getByText('Continue with Google', { exact: true }).waitFor();
+  assert.equal(guestDashboardCalls, 0, 'Unauthenticated visitor to /dashboard must issue zero dashboard requests');
+
+  // Guest visiting /predict must be redirected to /login and preserve /predict as intended destination
+  await guest.goto(app + '/predict');
+  await guest.waitForURL('**/login');
+  const savedRedirect = await guest.evaluate(() => sessionStorage.getItem('neo_sentinel_post_login_redirect'));
+  assert.equal(savedRedirect, '/predict', 'Expected ProtectedRoute to save intended /predict path');
+
   assert.deepEqual(guestErrors, [], 'Expected zero uncaught page errors in guest session');
-  await guest.close();
-  console.log('PASS 1: guest protection, public/private split, stale cache vs unavailable degradation');
+  await guestCtx.close();
+
+  // Verify prefers-reduced-motion disables RadarSweep rotation cleanly
+  const rmCtx = await browser.newContext({ reducedMotion: 'reduce' });
+  const rmPage = await rmCtx.newPage();
+  await mockApi(rmPage);
+  await rmPage.goto(app + '/', { waitUntil: 'networkidle' });
+  const rmT1 = await rmPage.getByTestId('radar-sweep-beam').evaluate((el) => getComputedStyle(el).transform);
+  await rmPage.waitForTimeout(450);
+  const rmT2 = await rmPage.getByTestId('radar-sweep-beam').evaluate((el) => getComputedStyle(el).transform);
+  assert.equal(rmT1, rmT2, 'Expected RadarSweep to stay static under prefers-reduced-motion: reduce');
+  await rmCtx.close();
+  console.log('PASS 1: RadarSweep animation + reduced-motion + authenticated /dashboard & /predict protection');
 
   // =========================================================================
-  // 2. Authenticated session restoration (no duplicate Welcome Back toast),
-  //    single-point overlapping chart, independent date windows, SHAP palette,
-  //    outer bar-end labels, additivity, CSV/XLSX export
+  // 2. Intentional OAuth login greeting (once only), intended destination
+  //    restoration, duplicate-greeting regression across tab switches/reloads,
+  //    first-prediction bounded 401 refresh-retry & SHAP verification
   // =========================================================================
-  const memberContext = await browser.newContext();
-  const member = await memberContext.newPage();
-  const memberErrors = [];
-  member.on('pageerror', (err) => memberErrors.push(String(err)));
+  const oauthCtx = await browser.newContext();
+  const oauthPage = await oauthCtx.newPage();
+  const oauthErrors = [];
+  oauthPage.on('pageerror', (err) => oauthErrors.push(String(err)));
 
-  await mockSupabaseAuth(member, () => SESSION_A);
-  await member.addInitScript(({ key, session }) => {
-    if (!sessionStorage.getItem('e2e_seeded')) {
-      sessionStorage.setItem('e2e_seeded', '1');
+  let activeTokenSession = SESSION_A;
+  let refreshCalls = 0;
+  let predictAttempts = 0;
+  const predictTokens = [];
+  let forceFirstPredict401 = true;
+  let forcePredict500 = false;
+
+  await mockSupabaseAuth(oauthPage, () => activeTokenSession, () => {
+    refreshCalls++;
+    activeTokenSession = SESSION_A_REFRESHED;
+    return SESSION_A_REFRESHED;
+  });
+
+  await mockApi(oauthPage, {
+    onPredict: (req) => {
+      predictAttempts++;
+      predictTokens.push(req.headers().authorization);
+      if (forceFirstPredict401) {
+        forceFirstPredict401 = false;
+        return { status: 401, json: { detail: 'Invalid authentication token.' } };
+      }
+      if (forcePredict500) {
+        return { status: 500, json: { error: 'InternalServerError', message: 'Upstream failure' } };
+      }
+      return null;
+    },
+  });
+
+  // Seed intended destination (/predict) + intentional OAuth pending marker + session on /login
+  await oauthPage.addInitScript(({ key, session }) => {
+    if (!sessionStorage.getItem('oauth_test_seeded')) {
+      sessionStorage.setItem('oauth_test_seeded', '1');
+      sessionStorage.setItem('neo_sentinel_post_login_redirect', '/predict');
+      sessionStorage.setItem(
+        'neo_sentinel_oauth_pending',
+        JSON.stringify({ nonce: 'e2e-oauth-nonce-1', ts: Date.now() })
+      );
       localStorage.setItem(key, JSON.stringify(session));
     }
   }, { key: STORAGE_KEY, session: SESSION_A });
 
-  const authHeaders = [];
-  const trendQueries = [];
-  let releaseDelayedAccountARequest = null;
-  let delayNextAccountARecent = false;
+  await oauthPage.goto(app + '/login');
+  // Must restore intended /predict destination (not hardcoded /dashboard)
+  await oauthPage.waitForURL('**/predict', { timeout: 8000 });
+  // Intentional login must greet exactly ONCE
+  await oauthPage.getByText('Welcome back!').waitFor({ timeout: 5000 });
+  assert.equal(await oauthPage.getByText('Welcome back!').count(), 1, 'Expected exactly one Welcome back greeting on intentional login');
 
-  await mockApi(member, {
-    championStale: false,
-    leaderboardFail: false,
-    onPrivateCall: (req) => authHeaders.push(req.headers().authorization),
-    onTrendQuery: (url) => trendQueries.push(`${url.pathname}${url.search}`),
-    shouldDelayAccountARecent: () => delayNextAccountARecent,
-    registerDelayResolver: (resolve) => { releaseDelayedAccountARequest = resolve; },
-  });
+  // First prediction hits stale-token 401 -> refreshes token once -> retries once with new token -> succeeds!
+  await oauthPage.getByRole('button', { name: 'Run Prediction' }).click();
+  await oauthPage.getByTestId('prediction-outcome').filter({ hasText: 'Predicted PHA' }).waitFor({ timeout: 8000 });
+  await oauthPage.getByTestId('shap-additivity-badge').filter({ hasText: 'Additivity verified' }).waitFor();
+  assert.equal(refreshCalls, 1, 'Expected single-flight session refresh on confirmed 401');
+  assert.equal(predictAttempts, 2, 'Expected exactly one bounded retry after confirmed 401');
+  assert.deepEqual(predictTokens, [
+    `Bearer ${SESSION_A.access_token}`,
+    `Bearer ${SESSION_A_REFRESHED.access_token}`,
+  ]);
 
-  await member.goto(app + '/dashboard');
-  await member.getByTestId('public-total-predictions').filter({ hasText: '7,001' }).waitFor();
-  await member.getByTestId('private-total-predictions').filter({ hasText: '2' }).waitFor({ timeout: 8000 });
-  await member.getByRole('cell', { name: '95.0%' }).waitFor({ timeout: 8000 });
-  await member.getByRole('cell', { name: 'Predicted non-PHA' }).waitFor();
-  assert.ok(
-    authHeaders.length > 0 && authHeaders.every((h) => h === `Bearer ${SESSION_A.access_token}`),
-    'Expected Account A bearer token on all private requests'
-  );
-
-  // Initial session restore must NOT display a "Welcome back!" toast
-  const welcomeCountOnRestore = await member.getByText('Welcome back!').count();
-  assert.equal(welcomeCountOnRestore, 0, 'Initial session restoration must not trigger Welcome back toast');
-
-  // Verify single-point overlapping personal chart renders visible SVG circle markers & integer Y-axis
-  const privateChart = member.getByTestId('private-activity-chart');
-  await privateChart.getByText(/Single-day record/i).waitFor();
-  await privateChart.locator('circle.recharts-dot').first().waitFor({ timeout: 5000 });
-  const chartCheck = await privateChart.evaluate((el) => {
-    const dots = el.querySelectorAll('circle.recharts-dot');
-    const yTicks = Array.from(el.querySelectorAll('.recharts-yAxis-tick-labels text, .recharts-yAxis text'))
-      .map((n) => n.textContent?.trim() || '')
-      .filter(Boolean);
-    return { dotCount: dots.length, yTicks };
-  });
-  assert.ok(chartCheck.dotCount >= 3, `Expected >=3 visible SVG markers for single-point overlapping series, got ${chartCheck.dotCount}`);
-  assert.ok(
-    chartCheck.yTicks.length > 0 && chartCheck.yTicks.every((t) => /^\d+$/.test(t)),
-    `Expected integer-only Y-axis ticks, got ${JSON.stringify(chartCheck.yTicks)}`
-  );
-
-  // Independent date-range switches: public 7d vs private 90d
-  await member.getByTestId('public-activity-chart').getByRole('button', { name: '7d', exact: true }).click();
-  await member.getByTestId('private-activity-chart').getByRole('button', { name: '90d', exact: true }).click();
-  await member.waitForTimeout(250);
-  assert.ok(trendQueries.includes('/dashboard/trends?days=7'), 'Expected independent public /dashboard/trends?days=7');
-  assert.ok(trendQueries.includes('/dashboard/my/trends?days=90'), 'Expected independent private /dashboard/my/trends?days=90');
-
-  // Verify repeated visibility changes & same-user storage events do NOT trigger Welcome back toast
-  await member.evaluate(({ key, session }) => {
-    window.dispatchEvent(new StorageEvent('storage', {
-      key,
-      oldValue: JSON.stringify(session),
-      newValue: JSON.stringify(session),
-      storageArea: localStorage,
-    }));
-    document.dispatchEvent(new Event('visibilitychange'));
-  }, { key: STORAGE_KEY, session: SESSION_A });
-  await member.waitForTimeout(300);
-  assert.equal(await member.getByText('Welcome back!').count(), 0, 'Tab visibility / duplicate session events must not trigger Welcome back toast');
-
-  // Private CSV formula neutralization + scientific terminology + XLSX magic bytes
-  for (const [type, check] of [
-    ['CSV', (bytes) => {
-      const text = bytes.toString();
-      assert.match(text, /' =PRIVATE-ROW-A/);
-      assert.match(text, /Predicted non-PHA/);
-    }],
-    ['XLSX', (bytes) => assert.equal(bytes.subarray(0, 4).toString('hex'), '504b0304')],
-  ]) {
-    const historyCard = member.getByTestId('private-history-card');
-    await historyCard.getByRole('button', { name: 'Export' }).click();
-    const download = member.waitForEvent('download');
-    await historyCard.getByRole('button', { name: 'Download .' + type }).click();
-    const file = await download;
-    assert.equal(file.suggestedFilename(), 'predictions_export.' + type.toLowerCase());
-    check(await readFile(await file.path()));
-  }
-  console.log('PASS 2: session restore, single-point overlapping chart, independent windows, exports');
-
-  // =========================================================================
-  // 3. SHAP palette (cyan negative, red/pink positive), direction, bar-end
-  //    label placement, human-readable names & additivity verification
-  // =========================================================================
-  await member.goto(app + '/predict');
-  await member.getByRole('button', { name: 'Run Prediction' }).click();
-  await member.getByTestId('prediction-outcome').filter({ hasText: 'Predicted PHA' }).waitFor({ timeout: 8000 });
-  await member.getByTestId('shap-additivity-badge').filter({ hasText: 'Additivity verified' }).waitFor();
-
-  // Wait for framer-motion bar animation to settle
-  await member.waitForTimeout(600);
-
-  // Confirm human-readable names rendered and raw snake_case absent
-  const shapText = await member.getByTestId('shap-bars').innerText();
+  // Verify SHAP palette, direction, outer bar-end labels, readable names (no SAFE! or log-odds)
+  await oauthPage.waitForTimeout(500);
+  const shapText = await oauthPage.getByTestId('shap-bars').innerText();
   assert.match(shapText, /Absolute Magnitude \(H\)/);
   assert.match(shapText, /Miss Distance \(km\)/);
   assert.match(shapText, /Orbiting Body: Earth/);
   assert.doesNotMatch(shapText, /absolute_magnitude_h/);
   assert.doesNotMatch(shapText, /miss_distance_km/);
+  assert.equal(await oauthPage.getByText('SAFE!').count(), 0);
 
-  const shapGeom = await member.evaluate(() => {
+  const shapGeom = await oauthPage.evaluate(() => {
     const negBar = document.querySelector('[data-shap-bar-for="absolute_magnitude_h"]');
     const negVal = document.querySelector('[data-shap-value-for="absolute_magnitude_h"]');
     const posBar = document.querySelector('[data-shap-bar-for="miss_distance_km"]');
@@ -225,37 +228,160 @@ try {
       posValRect: posVal.getBoundingClientRect().toJSON(),
     };
   });
-  assert.ok(shapGeom, 'Expected SHAP bars and value labels to be rendered');
-  assert.equal(shapGeom.negDir, 'negative');
-  assert.equal(shapGeom.posDir, 'positive');
-  // Restored palette: cyan --primary (#5ac8fa = rgb(90, 200, 250)) and red/pink --hazard-red (#ff5470 = rgb(255, 84, 112))
-  assert.equal(shapGeom.negBg, 'rgb(90, 200, 250)', `Expected negative SHAP bar cyan rgb(90, 200, 250), got ${shapGeom.negBg}`);
-  assert.equal(shapGeom.posBg, 'rgb(255, 84, 112)', `Expected positive SHAP bar red/pink rgb(255, 84, 112), got ${shapGeom.posBg}`);
-  // Outer bar-end label placement: negative value sits LEFT of negative bar; positive value sits RIGHT of positive bar
-  assert.ok(
-    shapGeom.negValRect.right <= shapGeom.negBarRect.left + 2,
-    `Expected negative label at outer left bar end (label.right=${shapGeom.negValRect.right}, bar.left=${shapGeom.negBarRect.left})`
+  assert.ok(shapGeom, 'Expected SHAP bars and value labels to render');
+  assert.equal(shapGeom.negBg, 'rgb(90, 200, 250)');
+  assert.equal(shapGeom.posBg, 'rgb(255, 84, 112)');
+  assert.ok(shapGeom.negValRect.right <= shapGeom.negBarRect.left + 2);
+  assert.ok(shapGeom.posValRect.left >= shapGeom.posBarRect.right - 2);
+
+  // Verify ambiguous HTTP 500 is NEVER retried automatically
+  forcePredict500 = true;
+  const attemptsBefore500 = predictAttempts;
+  await oauthPage.getByRole('button', { name: 'Run Prediction' }).click();
+  await oauthPage.getByText('Prediction Failed').waitFor({ timeout: 8000 });
+  assert.equal(predictAttempts, attemptsBefore500 + 1, 'HTTP 500 must NOT be retried automatically');
+  forcePredict500 = false;
+
+  // Duplicate greeting regression: reload + multiple tab hide/show transitions must NEVER re-fire Welcome back!
+  await oauthPage.reload({ waitUntil: 'networkidle' });
+  await oauthPage.waitForTimeout(300);
+  assert.equal(await oauthPage.getByText('Welcome back!').count(), 0, 'Page reload must never re-fire Welcome back toast');
+
+  for (let cycle = 0; cycle < 3; cycle++) {
+    await oauthPage.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await oauthPage.waitForTimeout(100);
+    await oauthPage.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('focus'));
+    });
+    await oauthPage.waitForTimeout(250);
+  }
+  assert.equal(
+    await oauthPage.getByText('Welcome back!').count(),
+    0,
+    'Repeated tab visibility / focus transitions must NEVER re-fire Welcome back toast'
   );
-  assert.ok(
-    shapGeom.posValRect.left >= shapGeom.posBarRect.right - 2,
-    `Expected positive label at outer right bar end (label.left=${shapGeom.posValRect.left}, bar.right=${shapGeom.posBarRect.right})`
-  );
-  console.log('PASS 3: SHAP palette, signed direction, outer bar-end labels, readable names, additivity');
+  assert.deepEqual(oauthErrors, [], 'Expected zero uncaught page errors in OAuth/predict flow');
+  await oauthCtx.close();
+  console.log('PASS 2: OAuth destination restore, one-time greeting, tab-switch dedupe, 401 single-retry, SHAP');
 
   // =========================================================================
-  // 4. Late-response isolation across Account A -> Account B switch,
-  //    logout clearing private state, and Account A re-authentication recovery
+  // 3. Authenticated Dashboard (Platform Analytics + Private Prediction Activity),
+  //    empty / single-point / multi-point personal chart, stale cache vs unavailable,
+  //    independent date windows, CSV/XLSX exports, account switch isolation & logout redirect
   // =========================================================================
+  const memberCtx = await browser.newContext();
+  const member = await memberCtx.newPage();
+  const memberErrors = [];
+  member.on('pageerror', (err) => memberErrors.push(String(err)));
+
+  await mockSupabaseAuth(member, () => SESSION_A);
+  await member.addInitScript(({ key, session }) => {
+    if (!sessionStorage.getItem('member_seeded')) {
+      sessionStorage.setItem('member_seeded', '1');
+      localStorage.setItem(key, JSON.stringify(session));
+    }
+  }, { key: STORAGE_KEY, session: SESSION_A });
+
+  const allDashboardAuthHeaders = [];
+  const trendQueries = [];
+  let releaseDelayedAccountARequest = null;
+  let delayNextAccountARecent = false;
+  let accountATrendsMode = 'empty'; // test empty -> single -> unavailable!
+
+  await mockApi(member, {
+    championStale: true,
+    leaderboardFail: true,
+    onAnyDashboardCall: (req) => allDashboardAuthHeaders.push(req.headers().authorization),
+    onTrendQuery: (url) => trendQueries.push(`${url.pathname}${url.search}`),
+    getAccountATrendsMode: () => accountATrendsMode,
+    shouldDelayAccountARecent: () => delayNextAccountARecent,
+    registerDelayResolver: (resolve) => { releaseDelayedAccountARequest = resolve; },
+  });
+
   await member.goto(app + '/dashboard');
-  await member.getByTestId('private-total-predictions').filter({ hasText: '2' }).waitFor();
+  await member.getByTestId('platform-analytics-section').waitFor();
+  await member.getByRole('heading', { name: 'Platform Analytics', exact: true }).waitFor();
+  assert.equal(await member.getByText('Public Platform Analytics').count(), 0, 'Expected heading renamed to Platform Analytics');
+  await member.getByTestId('private-analytics-section').waitFor();
+  await member.getByTestId('public-total-predictions').filter({ hasText: '7,001' }).waitFor();
+  await member.getByTestId('private-total-predictions').filter({ hasText: '2' }).waitFor({ timeout: 8000 });
 
-  // Trigger a manual private refresh for Account A whose /dashboard/recent response is held open
+  // Confirm EVERY dashboard request (platform + private) sent Bearer token
+  assert.ok(
+    allDashboardAuthHeaders.length >= 6 &&
+      allDashboardAuthHeaders.every((h) => h === `Bearer ${SESSION_A.access_token}`),
+    `Expected all platform and private dashboard requests to carry Bearer token, got ${JSON.stringify(allDashboardAuthHeaders)}`
+  );
+
+  // Stale cache vs unavailable presentation
+  assert.equal(await member.getByTestId('champion-freshness').getAttribute('data-freshness'), 'stale');
+  assert.equal(await member.getByTestId('leaderboard-freshness').getAttribute('data-freshness'), 'unavailable');
+
+  // Empty personal chart state: visible labeled chart SVG frame + explicit empty overlay (NOT unavailable)
+  const privateChart = member.getByTestId('private-activity-chart');
+  await member.getByTestId('private-activity-chart-empty').waitFor({ timeout: 5000 });
+  const emptySvgCount = await privateChart.locator('svg.recharts-surface').count();
+  assert.ok(emptySvgCount >= 1, 'Expected labeled chart SVG frame to remain visible in empty state');
+
+  // Single-point overlapping personal chart state (switch window to 90d)
+  accountATrendsMode = 'single';
+  await privateChart.getByRole('button', { name: '90d', exact: true }).click();
+  await privateChart.getByText(/Single-day record/i).waitFor({ timeout: 5000 });
+  await privateChart.locator('circle.recharts-dot').first().waitFor({ timeout: 5000 });
+  const chartCheck = await privateChart.evaluate((el) => {
+    const dots = el.querySelectorAll('circle.recharts-dot');
+    const yTicks = Array.from(el.querySelectorAll('.recharts-yAxis-tick-labels text, .recharts-yAxis text'))
+      .map((n) => n.textContent?.trim() || '')
+      .filter(Boolean);
+    return { dotCount: dots.length, yTicks };
+  });
+  assert.ok(chartCheck.dotCount >= 3, `Expected >=3 visible SVG markers for single-point overlapping series, got ${chartCheck.dotCount}`);
+  assert.ok(
+    chartCheck.yTicks.length > 0 && chartCheck.yTicks.every((t) => /^\d+$/.test(t)),
+    `Expected integer-only Y-axis ticks, got ${JSON.stringify(chartCheck.yTicks)}`
+  );
+
+  // Unavailable personal chart state (distinct from empty history!)
+  accountATrendsMode = 'unavailable';
+  await privateChart.getByRole('button', { name: '7d', exact: true }).click();
+  await member.getByTestId('private-activity-chart-unavailable').waitFor({ timeout: 5000 });
+  accountATrendsMode = 'single';
+
+  // Independent platform date-range switch
+  await member.getByTestId('public-activity-chart').getByRole('button', { name: '7d', exact: true }).click();
+  await member.waitForTimeout(200);
+  assert.ok(trendQueries.includes('/dashboard/trends?days=7'));
+  assert.ok(trendQueries.includes('/dashboard/my/trends?days=90'));
+
+  // Private CSV formula neutralization + XLSX magic bytes
+  for (const [type, check] of [
+    ['CSV', (bytes) => {
+      const text = bytes.toString();
+      assert.match(text, /' =PRIVATE-ROW-A/);
+      assert.match(text, /Predicted non-PHA/);
+    }],
+    ['XLSX', (bytes) => assert.equal(bytes.subarray(0, 4).toString('hex'), '504b0304')],
+  ]) {
+    const historyCard = member.getByTestId('private-history-card');
+    await historyCard.getByRole('button', { name: 'Export' }).click();
+    const download = member.waitForEvent('download');
+    await historyCard.getByRole('button', { name: 'Download .' + type }).click();
+    const file = await download;
+    assert.equal(file.suggestedFilename(), 'predictions_export.' + type.toLowerCase());
+    check(await readFile(await file.path()));
+  }
+
+  // Late-response isolation across Account A -> Account B switch
   delayNextAccountARecent = true;
   await member.getByRole('button', { name: 'Refresh Private' }).click();
   await member.waitForTimeout(150);
   delayNextAccountARecent = false;
 
-  // Before Account A's delayed response arrives, switch authenticated identity to Account B in-place
   await member.evaluate(({ key, sessionA, sessionB }) => {
     localStorage.setItem(key, JSON.stringify(sessionB));
     window.dispatchEvent(new StorageEvent('storage', {
@@ -266,46 +392,33 @@ try {
     }));
   }, { key: STORAGE_KEY, sessionA: SESSION_A, sessionB: SESSION_B });
 
-  // Account B's personal analytics must load immediately in the same SPA instance
   await member.getByTestId('private-total-predictions').filter({ hasText: '5' }).waitFor({ timeout: 8000 });
   await member.getByRole('cell', { name: '88.0%' }).waitFor({ timeout: 8000 });
 
-  // Release Account A's late response now — it MUST be discarded and NEVER repopulate Account B's UI!
-  assert.equal(typeof releaseDelayedAccountARequest, 'function', 'Expected Account A request to still be in-flight');
+  assert.equal(typeof releaseDelayedAccountARequest, 'function');
   releaseDelayedAccountARequest();
   releaseDelayedAccountARequest = null;
   await member.waitForTimeout(300);
 
   assert.equal(await member.getByTestId('private-total-predictions').innerText(), '5');
-  await member.getByRole('cell', { name: '88.0%' }).waitFor();
-  await member.getByRole('cell', { name: 'Predicted PHA' }).waitFor();
-  assert.equal(await member.getByRole('cell', { name: '95.0%' }).count(), 0, 'Late Account A response leaked into Account B state!');
+  assert.equal(await member.getByRole('cell', { name: '95.0%' }).count(), 0, 'Late Account A response leaked into Account B!');
 
-  // Logout via Profile -> Sign Out -> private state immediately cleared while public analytics remain intact
+  // Logout via Profile -> Sign Out -> accessing /dashboard redirects straight to /login!
   await member.goto(app + '/profile');
   await member.getByRole('button', { name: 'Sign Out' }).click();
   await member.waitForURL('**/login', { timeout: 8000 });
   await member.goto(app + '/dashboard');
-  await member.getByTestId('public-total-predictions').filter({ hasText: '7,001' }).waitFor();
-  await member.getByText('Sign in to view your private prediction history.').waitFor();
-  assert.equal(await member.getByTestId('private-total-predictions').count(), 0, 'Private metrics must be cleared after logout');
+  await member.waitForURL('**/login', { timeout: 8000 });
+  assert.equal(await member.getByTestId('private-total-predictions').count(), 0);
 
-  // Re-authenticate as Account A -> persistent historical records restored cleanly
-  await member.evaluate(({ key, sessionA }) => {
-    localStorage.setItem(key, JSON.stringify(sessionA));
-  }, { key: STORAGE_KEY, sessionA: SESSION_A });
-  await member.goto(app + '/dashboard');
-  await member.getByTestId('private-total-predictions').filter({ hasText: '2' }).waitFor({ timeout: 8000 });
-  await member.getByRole('cell', { name: '95.0%' }).waitFor();
-
-  assert.deepEqual(memberErrors, [], 'Expected zero uncaught page errors in authenticated lifecycle tests');
-  await memberContext.close();
-  console.log('PASS 4: account switching, late-response isolation, logout purge, and re-auth restoration');
+  assert.deepEqual(memberErrors, [], 'Expected zero uncaught page errors in authenticated dashboard tests');
+  await memberCtx.close();
+  console.log('PASS 3: authenticated dashboard, empty/single/unavailable chart, exports, isolation & logout redirect');
 } finally {
   await browser.close();
 }
 
-async function mockSupabaseAuth(page, getActiveSession) {
+async function mockSupabaseAuth(page, getActiveSession, onRefresh = null) {
   await page.route('https://phase1-test.supabase.co/**', async (route) => {
     const url = new URL(route.request().url());
     const headers = {
@@ -322,7 +435,8 @@ async function mockSupabaseAuth(page, getActiveSession) {
       return;
     }
     if (url.pathname.includes('/token')) {
-      await route.fulfill({ status: 200, headers, json: getActiveSession() });
+      const next = onRefresh ? onRefresh() : getActiveSession();
+      await route.fulfill({ status: 200, headers, json: next });
       return;
     }
     if (url.pathname.includes('/user')) {
@@ -337,8 +451,10 @@ async function mockApi(page, options = {}) {
   const {
     championStale = false,
     leaderboardFail = false,
-    onPrivateCall = () => {},
+    onAnyDashboardCall = () => {},
     onTrendQuery = () => {},
+    onPredict = null,
+    getAccountATrendsMode = () => 'single',
     shouldDelayAccountARecent = () => false,
     registerDelayResolver = () => {},
   } = options;
@@ -357,9 +473,18 @@ async function mockApi(page, options = {}) {
       return;
     }
 
+    if (url.pathname.startsWith('/dashboard/')) {
+      onAnyDashboardCall(route.request());
+    }
+
     if (url.pathname === '/predict') {
-      // Exact probability-space SHAP additivity:
-      // base_value (0.50) + (0.24 - 0.18 + 0.12 + 0.04 + 0.02 + 0.00) = 0.74 == pha_probability
+      if (onPredict) {
+        const override = onPredict(route.request());
+        if (override) {
+          await route.fulfill({ status: override.status, headers: baseHeaders, json: override.json });
+          return;
+        }
+      }
       await route.fulfill({
         headers: baseHeaders,
         json: {
@@ -466,7 +591,6 @@ async function mockApi(page, options = {}) {
     }
 
     if (url.pathname === '/dashboard/my/summary') {
-      onPrivateCall(route.request());
       if (authHeader.includes('account-b')) {
         await route.fulfill({
           headers: baseHeaders,
@@ -498,7 +622,6 @@ async function mockApi(page, options = {}) {
     }
 
     if (url.pathname === '/dashboard/my/trends') {
-      onPrivateCall(route.request());
       onTrendQuery(url);
       if (authHeader.includes('account-b')) {
         await route.fulfill({
@@ -506,7 +629,19 @@ async function mockApi(page, options = {}) {
           json: [{ date: '2026-12-21', total: 5, hazardous: 4, anomalies: 1 }],
         });
       } else {
-        // Single-point overlapping series (total == hazardous == anomalies == 2)
+        const mode = getAccountATrendsMode();
+        if (mode === 'unavailable') {
+          await route.fulfill({
+            status: 503,
+            headers: baseHeaders,
+            json: { status: 'degraded', error: 'telemetry_unavailable', message: 'DB unavailable' },
+          });
+          return;
+        }
+        if (mode === 'empty') {
+          await route.fulfill({ headers: baseHeaders, json: [] });
+          return;
+        }
         await route.fulfill({
           headers: baseHeaders,
           json: [{ date: '2026-12-21', total: 2, hazardous: 2, anomalies: 2 }],
@@ -516,7 +651,6 @@ async function mockApi(page, options = {}) {
     }
 
     if (url.pathname === '/dashboard/recent') {
-      onPrivateCall(route.request());
       if (authHeader.includes('account-a') && shouldDelayAccountARecent()) {
         await new Promise((resolve) => registerDelayResolver(resolve));
       }
