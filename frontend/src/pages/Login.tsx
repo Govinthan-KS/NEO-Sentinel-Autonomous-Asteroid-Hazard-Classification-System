@@ -1,21 +1,43 @@
 import React, { useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { useAuth } from '@/context/AuthContext';
+import { useLocation, useNavigate } from 'react-router-dom';
+import {
+  consumePostLoginRedirect,
+  sanitizeInternalPath,
+  useAuth,
+} from '@/context/AuthContext';
 import { Globe } from 'lucide-react';
 import { GlassCard } from '@/components/ui/GlassCard';
 import { AnimatedBackground } from '@/components/layout/AnimatedBackground';
 import { Navbar } from '@/components/layout/Navbar';
 import { Footer } from '@/components/layout/Footer';
 
+interface LoginLocationState {
+  from?: {
+    pathname?: string;
+    search?: string;
+  };
+}
+
 export const Login: React.FC = () => {
   const { user, loading, signInWithGoogle } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
+  const fromObj = (location.state as LoginLocationState | null)?.from;
+  const statePath = fromObj?.pathname ? `${fromObj.pathname}${fromObj.search ?? ''}` : null;
 
   useEffect(() => {
     if (!loading && user) {
-      navigate('/dashboard', { replace: true });
+      const target = statePath
+        ? sanitizeInternalPath(statePath, '/dashboard')
+        : consumePostLoginRedirect('/dashboard');
+      navigate(target, { replace: true });
     }
-  }, [user, loading, navigate]);
+  }, [user, loading, navigate, statePath]);
+
+  const handleGoogleSignIn = () => {
+    const intended = statePath ? sanitizeInternalPath(statePath, '/dashboard') : undefined;
+    void signInWithGoogle(intended);
+  };
 
   return (
     <div className="relative min-h-screen flex flex-col">
@@ -40,7 +62,7 @@ export const Login: React.FC = () => {
           </p>
 
           <button
-            onClick={signInWithGoogle}
+            onClick={handleGoogleSignIn}
             disabled={loading}
             className="w-full py-3 px-4 bg-white hover:bg-slate-50 text-slate-900 rounded-xl font-medium transition-all duration-200 flex items-center justify-center gap-3 shadow-lg hover:shadow-xl hover:-translate-y-0.5 disabled:opacity-70 disabled:hover:translate-y-0 disabled:cursor-not-allowed"
           >

@@ -36,12 +36,24 @@ interface ActivityChartProps {
 }
 
 function formatAxisDate(val: string): string {
+  if (!val) return '';
   const parts = String(val).split('-');
   if (parts.length === 3) {
     return `${Number(parts[1])}/${Number(parts[2])}`;
   }
   const parsed = new Date(val);
   return Number.isNaN(parsed.getTime()) ? val : `${parsed.getMonth() + 1}/${parsed.getDate()}`;
+}
+
+function normalizePoints(raw: ActivityTrendPoint[]): ActivityTrendPoint[] {
+  return raw
+    .filter((p) => p && typeof p.date === 'string' && p.date.length > 0)
+    .map((p) => ({
+      date: p.date,
+      total: Number.isFinite(Number(p.total)) ? Math.max(0, Math.round(Number(p.total))) : 0,
+      hazardous: Number.isFinite(Number(p.hazardous)) ? Math.max(0, Math.round(Number(p.hazardous))) : 0,
+      anomalies: Number.isFinite(Number(p.anomalies)) ? Math.max(0, Math.round(Number(p.anomalies))) : 0,
+    }));
 }
 
 export function ActivityChart({
@@ -57,15 +69,24 @@ export function ActivityChart({
   onRetry,
   testId,
 }: ActivityChartProps) {
-  const isSinglePoint = data.length === 1;
-  const hasOverlap = data.some(
+  const normalized = normalizePoints(data);
+  const isEmpty = normalized.length === 0;
+  const isSinglePoint = normalized.length === 1;
+  const hasOverlap = normalized.some(
     (point) =>
       (point.total > 0 && (point.total === point.hazardous || point.total === point.anomalies)) ||
       (point.hazardous > 0 && point.hazardous === point.anomalies)
   );
 
+  // For genuinely empty datasets (distinct from unavailable errors), keep a visible
+  // labeled chart frame with integer axes and an explicit empty-state overlay.
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const chartData = isEmpty
+    ? [{ date: todayIso, total: 0, hazardous: 0, anomalies: 0 }]
+    : normalized;
+
   return (
-    <GlassCard className="p-6 sm:p-7" data-testid={testId}>
+    <GlassCard className="p-6 sm:p-7 min-w-0" data-testid={testId}>
       <div className="flex flex-wrap items-start justify-between gap-4 mb-5">
         <div>
           <h3 className="text-base font-bold m-0 text-[#eef3ff]">{title}</h3>
@@ -94,11 +115,17 @@ export function ActivityChart({
       </div>
 
       {loading ? (
-        <div className="h-[280px] rounded-xl bg-[rgba(120,170,255,0.05)] border border-[rgba(150,190,255,0.12)] animate-pulse flex items-center justify-center font-mono text-xs text-[#8fa3c8]">
+        <div
+          data-testid={testId ? `${testId}-loading` : undefined}
+          className="h-[280px] rounded-xl bg-[rgba(120,170,255,0.05)] border border-[rgba(150,190,255,0.12)] animate-pulse flex items-center justify-center font-mono text-xs text-[#8fa3c8]"
+        >
           Loading activity series...
         </div>
       ) : unavailable ? (
-        <div className="h-[280px] flex flex-col items-center justify-center gap-3 text-anomaly-amber font-mono text-sm border border-dashed border-[rgba(255,180,84,0.3)] rounded-xl px-4 text-center">
+        <div
+          data-testid={testId ? `${testId}-unavailable` : undefined}
+          className="h-[280px] flex flex-col items-center justify-center gap-3 text-anomaly-amber font-mono text-sm border border-dashed border-[rgba(255,180,84,0.3)] rounded-xl px-4 text-center"
+        >
           <span>{unavailableMessage}</span>
           {onRetry && (
             <button
@@ -110,15 +137,11 @@ export function ActivityChart({
             </button>
           )}
         </div>
-      ) : data.length === 0 ? (
-        <div className="h-[280px] flex items-center justify-center text-[#c7d3ee] font-mono text-sm border border-dashed border-[rgba(150,190,255,0.2)] rounded-xl px-4 text-center">
-          {emptyMessage}
-        </div>
       ) : (
         <>
-          <div className="h-[280px] w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={data} margin={{ top: 10, right: 16, left: 4, bottom: 5 }}>
+          <div className="relative h-[280px] w-full min-w-0">
+            <ResponsiveContainer width="100%" height={280} minWidth={0}>
+              <LineChart data={chartData} margin={{ top: 10, right: 16, left: 4, bottom: 5 }}>
                 <CartesianGrid
                   strokeDasharray="3 3"
                   stroke="rgba(150,190,255,0.1)"
@@ -129,7 +152,7 @@ export function ActivityChart({
                   stroke="#5c6f94"
                   fontSize={11}
                   tickMargin={10}
-                  padding={{ left: isSinglePoint ? 40 : 12, right: isSinglePoint ? 40 : 12 }}
+                  padding={{ left: isSinglePoint || isEmpty ? 40 : 12, right: isSinglePoint || isEmpty ? 40 : 12 }}
                   tickFormatter={formatAxisDate}
                 />
                 <YAxis
@@ -140,19 +163,21 @@ export function ActivityChart({
                   allowDecimals={false}
                   domain={[0, (dataMax: number) => Math.max(1, Math.ceil(dataMax))]}
                 />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: 'rgba(8,12,22,0.95)',
-                    border: '1px solid rgba(150,190,255,0.25)',
-                    borderRadius: '8px',
-                  }}
-                  itemStyle={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '12px' }}
-                  labelStyle={{ color: '#8fa3c8', fontSize: '12px', marginBottom: '4px' }}
-                  formatter={(value: unknown, name: unknown) => [
-                    Number.isFinite(Number(value)) ? Math.round(Number(value)).toLocaleString() : String(value),
-                    String(name),
-                  ]}
-                />
+                {!isEmpty && (
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: 'rgba(8,12,22,0.95)',
+                      border: '1px solid rgba(150,190,255,0.25)',
+                      borderRadius: '8px',
+                    }}
+                    itemStyle={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '12px' }}
+                    labelStyle={{ color: '#8fa3c8', fontSize: '12px', marginBottom: '4px' }}
+                    formatter={(value: unknown, name: unknown) => [
+                      Number.isFinite(Number(value)) ? Math.round(Number(value)).toLocaleString() : String(value),
+                      String(name),
+                    ]}
+                  />
+                )}
                 <Legend
                   iconType="circle"
                   wrapperStyle={{ fontSize: '12px', paddingTop: '10px' }}
@@ -162,9 +187,13 @@ export function ActivityChart({
                   dataKey="total"
                   name="Total Predictions"
                   stroke="var(--primary)"
-                  strokeWidth={2.5}
-                  dot={{ r: isSinglePoint ? 7 : 5, fill: 'var(--primary)', stroke: '#05070d', strokeWidth: 1.5 }}
-                  activeDot={{ r: 8 }}
+                  strokeWidth={isEmpty ? 0 : 2.5}
+                  dot={
+                    isEmpty
+                      ? false
+                      : { r: isSinglePoint ? 7 : 5, fill: 'var(--primary)', stroke: '#05070d', strokeWidth: 1.5 }
+                  }
+                  activeDot={isEmpty ? false : { r: 8 }}
                   isAnimationActive={false}
                 />
                 <Line
@@ -172,10 +201,14 @@ export function ActivityChart({
                   dataKey="hazardous"
                   name="Predicted PHA"
                   stroke="var(--hazard-red)"
-                  strokeWidth={2}
+                  strokeWidth={isEmpty ? 0 : 2}
                   strokeDasharray="6 4"
-                  dot={{ r: isSinglePoint ? 5 : 3.8, fill: 'var(--hazard-red)', stroke: '#05070d', strokeWidth: 1.2 }}
-                  activeDot={{ r: 6.5 }}
+                  dot={
+                    isEmpty
+                      ? false
+                      : { r: isSinglePoint ? 5 : 3.8, fill: 'var(--hazard-red)', stroke: '#05070d', strokeWidth: 1.2 }
+                  }
+                  activeDot={isEmpty ? false : { r: 6.5 }}
                   isAnimationActive={false}
                 />
                 <Line
@@ -183,20 +216,36 @@ export function ActivityChart({
                   dataKey="anomalies"
                   name="Anomaly Flags"
                   stroke="var(--anomaly-amber)"
-                  strokeWidth={2}
+                  strokeWidth={isEmpty ? 0 : 2}
                   strokeDasharray="2 3"
-                  dot={{ r: isSinglePoint ? 3.2 : 2.6, fill: 'var(--anomaly-amber)', stroke: '#05070d', strokeWidth: 1 }}
-                  activeDot={{ r: 5 }}
+                  dot={
+                    isEmpty
+                      ? false
+                      : { r: isSinglePoint ? 3.2 : 2.6, fill: 'var(--anomaly-amber)', stroke: '#05070d', strokeWidth: 1 }
+                  }
+                  activeDot={isEmpty ? false : { r: 5 }}
                   isAnimationActive={false}
                 />
               </LineChart>
             </ResponsiveContainer>
+
+            {isEmpty && (
+              <div
+                data-testid={testId ? `${testId}-empty` : undefined}
+                className="pointer-events-none absolute inset-0 flex items-center justify-center pb-8 px-6"
+              >
+                <div className="px-4 py-2 rounded-lg bg-[rgba(5,7,13,0.82)] border border-[rgba(150,190,255,0.2)] text-[#c7d3ee] font-mono text-xs text-center">
+                  {emptyMessage}
+                </div>
+              </div>
+            )}
           </div>
-          {(isSinglePoint || hasOverlap) && (
+
+          {!isEmpty && (isSinglePoint || hasOverlap) && (
             <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[#7c93bc]">
               {isSinglePoint && (
                 <span>
-                  Single-day record ({data[0].date}): markers plotted for Total ({data[0].total}), Predicted PHA ({data[0].hazardous}), and Anomaly Flags ({data[0].anomalies}).
+                  Single-day record ({normalized[0].date}): markers plotted for Total ({normalized[0].total}), Predicted PHA ({normalized[0].hazardous}), and Anomaly Flags ({normalized[0].anomalies}).
                 </span>
               )}
               {hasOverlap && (

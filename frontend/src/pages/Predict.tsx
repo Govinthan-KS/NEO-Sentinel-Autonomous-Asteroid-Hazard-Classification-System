@@ -8,6 +8,7 @@ import { ShapBars, type ShapFeature } from '@/components/ui/ShapBars';
 import { NumberInput } from '@/components/ui/NumberInput';
 import { showSuccessToast, showInfoToast, showWarningToast, handleApiError } from '@/utils/toast';
 import { useAuth } from '@/context/AuthContext';
+import { authenticatedFetch } from '@/lib/authFetch';
 import { RefreshCw, AlertTriangle } from 'lucide-react';
 
 interface TelemetryForm {
@@ -31,7 +32,7 @@ const PRESETS = [
 const PREDICT_TIMEOUT_MS = 20000;
 
 export function Predict() {
-  const { session } = useAuth();
+  const { userId, loading: authLoading } = useAuth();
   const [form, setForm] = useState<TelemetryForm>(PRESETS[1].values);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -49,7 +50,13 @@ export function Predict() {
   const [baseValue, setBaseValue] = useState<number | null>(null);
   const [outputSpace, setOutputSpace] = useState<string | null>(null);
 
+  const authReady = !authLoading && Boolean(userId);
+
   const handleRunPrediction = async () => {
+    if (!authReady || !userId) {
+      showWarningToast('Session Restoring', 'Please wait a moment for authentication to finish initializing.');
+      return;
+    }
     if (loading) {
       showWarningToast('Action in progress', 'Please wait for the current prediction to finish.');
       return;
@@ -77,18 +84,15 @@ export function Predict() {
         orbiting_body: form.orbiting_body
       };
 
-      const headers: HeadersInit = {
-        'Content-Type': 'application/json'
-      };
-      if (session?.access_token) {
-        headers['Authorization'] = `Bearer ${session.access_token}`;
-      }
-
-      const predictRes = await fetch(`${baseUrl}/predict?include_explanation=true`, {
+      const predictRes = await authenticatedFetch(`${baseUrl}/predict?include_explanation=true`, {
         method: 'POST',
-        headers,
+        headers: {
+          'Content-Type': 'application/json',
+        },
         body: JSON.stringify(payload),
-        signal: controller.signal
+        signal: controller.signal,
+        expectedUserId: userId,
+        retryOn401: true,
       });
 
       if (!predictRes.ok) {
@@ -265,7 +269,8 @@ export function Predict() {
 
               <button
                 onClick={handleRunPrediction}
-                className={`mt-2 min-h-[44px] p-3.5 rounded-xl flex items-center justify-center gap-2 bg-gradient-to-br from-[rgba(90,200,250,0.25)] to-[rgba(163,230,53,0.18)] border border-[rgba(150,190,255,0.4)] shadow-[0_0_24px_rgba(90,200,250,0.15)] text-text-primary font-bold text-sm hover:scale-[1.02] active:scale-[0.98] transition-all ${loading ? 'opacity-50 cursor-wait pointer-events-auto' : ''}`}
+                disabled={!authReady || loading}
+                className={`mt-2 min-h-[44px] p-3.5 rounded-xl flex items-center justify-center gap-2 bg-gradient-to-br from-[rgba(90,200,250,0.25)] to-[rgba(163,230,53,0.18)] border border-[rgba(150,190,255,0.4)] shadow-[0_0_24px_rgba(90,200,250,0.15)] text-text-primary font-bold text-sm hover:scale-[1.02] active:scale-[0.98] transition-all disabled:opacity-50 disabled:cursor-not-allowed ${loading ? 'opacity-50 cursor-wait pointer-events-auto' : ''}`}
               >
                 {loading && (
                   <svg className="animate-spin -ml-1 mr-2 h-4 w-4 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
@@ -273,7 +278,7 @@ export function Predict() {
                     <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
                   </svg>
                 )}
-                {loading ? 'Running Prediction...' : 'Run Prediction'}
+                {!authReady ? 'Restoring Session...' : loading ? 'Running Prediction...' : 'Run Prediction'}
               </button>
             </div>
           </GlassCard>
