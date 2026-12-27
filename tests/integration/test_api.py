@@ -165,6 +165,7 @@ def test_liveness_readiness_and_degraded_dependencies():
 
 def test_dashboard_summary_trends_never_mask_db_outage_as_zero():
     app.state.predictor = _make_fake_predictor()
+    app.dependency_overrides[get_current_user] = lambda: {"user_id": "user-a"}
     client = TestClient(app)
 
     @contextmanager
@@ -179,6 +180,38 @@ def test_dashboard_summary_trends_never_mask_db_outage_as_zero():
             data = resp.json()
             assert data["status"] == "degraded"
             assert data["db_healthy"] is False
+
+
+def test_platform_dashboard_endpoints_require_auth_by_default_and_support_temp_compat(monkeypatch):
+    app.state.predictor = _make_fake_predictor()
+    client = TestClient(app)
+
+    # Default (fail-closed): all shared platform dashboard endpoints require auth
+    monkeypatch.delenv("REQUIRE_AUTH_FOR_PLATFORM_DASHBOARD", raising=False)
+    for ep in ("/dashboard/summary", "/dashboard/trends", "/dashboard/champion", "/dashboard/leaderboard"):
+        assert client.get(ep).status_code == 401
+
+    # Operational health endpoints remain independently accessible without auth
+    assert client.get("/health").status_code == 200
+
+    # Temporary compatibility mode allows unauthenticated platform endpoints while keeping personal endpoints locked
+    monkeypatch.setenv("REQUIRE_AUTH_FOR_PLATFORM_DASHBOARD", "false")
+    assert client.get("/dashboard/my/summary").status_code == 401
+    assert client.get("/dashboard/my/trends").status_code == 401
+    assert client.get("/dashboard/recent").status_code == 401
+
+    @contextmanager
+    def fake_summary_conn():
+        conn = MagicMock()
+        cur = MagicMock()
+        cur.fetchone.return_value = (12, 3, 2, 12)
+        conn.cursor.return_value.__enter__.return_value = cur
+        yield conn
+
+    with patch("asteroid_classifier.api.dashboard_routes.get_db_connection", fake_summary_conn):
+        r_compat = client.get("/dashboard/summary")
+        assert r_compat.status_code == 200
+        assert r_compat.json()["total_predictions"] == 12
 
 
 def test_cross_user_isolation_and_legacy_row_protection():
@@ -345,6 +378,7 @@ def test_contact_html_escaping(monkeypatch):
 
 
 def test_bounded_mlflow_cache_and_degraded_503():
+    app.dependency_overrides[get_current_user] = lambda: {"user_id": "user-a"}
     client = TestClient(app)
     app.state.predictor = _make_fake_predictor()
 
@@ -466,6 +500,7 @@ def test_personal_summary_and_trends_ownership_isolation():
 
 
 def test_mlflow_cache_updated_at_stale_fallback_and_bounded_refresh():
+    app.dependency_overrides[get_current_user] = lambda: {"user_id": "user-a"}
     client = TestClient(app)
     app.state.predictor = _make_fake_predictor()
 

@@ -7,7 +7,11 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse
 from mlflow.tracking import MlflowClient
 
-from asteroid_classifier.api.auth import get_current_user
+from asteroid_classifier.api.auth import (
+    get_current_user,
+    is_platform_dashboard_auth_required,
+    require_platform_dashboard_user,
+)
 from asteroid_classifier.api.schemas import (
     ChampionMetricsResponse,
     DashboardSummaryResponse,
@@ -240,7 +244,10 @@ def get_champion_metrics(
     request: Request,
     response: Response,
     refresh: bool = Query(default=False, description="Request a bounded upstream refresh"),
+    _current_user: dict | None = Depends(require_platform_dashboard_user),
 ):
+    if is_platform_dashboard_auth_required():
+        response.headers["Cache-Control"] = "private, no-store"
     predictor = getattr(request.app.state, "predictor", None)
     loaded_run_id = getattr(predictor, "run_id", None) if predictor else None
     loaded_version = getattr(predictor, "model_version", None) if predictor else None
@@ -278,7 +285,10 @@ def get_champion_metrics(
 def get_leaderboard(
     response: Response,
     refresh: bool = Query(default=False, description="Request a bounded upstream refresh"),
+    _current_user: dict | None = Depends(require_platform_dashboard_user),
 ):
+    if is_platform_dashboard_auth_required():
+        response.headers["Cache-Control"] = "private, no-store"
     try:
         results, stale, updated_at = _mlflow_cache.fetch_with_meta(
             "leaderboard", _fetch_leaderboard_from_mlflow, force_refresh=refresh
@@ -298,8 +308,14 @@ def get_leaderboard(
 
 
 @router.get("/summary", response_model=DashboardSummaryResponse)
-def get_summary(request: Request):
-    """Public privacy-safe aggregate summary across all predictions."""
+def get_summary(
+    request: Request,
+    response: Response,
+    _current_user: dict | None = Depends(require_platform_dashboard_user),
+):
+    """Aggregate summary across all predictions (authenticated by default)."""
+    if is_platform_dashboard_auth_required():
+        response.headers["Cache-Control"] = "private, no-store"
     try:
         with get_db_connection() as conn:
             with conn.cursor() as cur:
@@ -412,8 +428,14 @@ def get_recent(
 
 
 @router.get("/trends", response_model=List[TrendPoint])
-def get_trends(days: int = Query(default=30, ge=1, le=365)):
-    """Public privacy-safe aggregate daily trend series."""
+def get_trends(
+    response: Response,
+    days: int = Query(default=30, ge=1, le=365),
+    _current_user: dict | None = Depends(require_platform_dashboard_user),
+):
+    """Aggregate daily trend series (authenticated by default)."""
+    if is_platform_dashboard_auth_required():
+        response.headers["Cache-Control"] = "private, no-store"
     try:
         with get_db_connection() as conn:
             with conn.cursor() as cur:

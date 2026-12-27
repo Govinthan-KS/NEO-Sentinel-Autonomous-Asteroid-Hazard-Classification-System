@@ -31,3 +31,58 @@
     @apply bg-background text-foreground font-sans antialiased;
   }
 }
+
+@keyframes radar-sweep-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes radar-blip-pulse {
+  0% {
+    opacity: 0;
+  }
+  10% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.radar-sweep-beam {
+  animation: radar-sweep-spin 6s linear infinite;
+  will-change: transform;
+}
+
+.radar-blip {
+  opacity: 0;
+  animation: radar-blip-pulse 6s linear infinite;
+  will-change: opacity;
+}
+
+.radar-blip-delay-1 {
+  animation-delay: 0.5s;
+}
+
+.radar-blip-delay-2 {
+  animation-delay: 3.5s;
+}
+
+.radar-blip-delay-3 {
+  animation-delay: 2s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .radar-sweep-beam {
+    animation: none !important;
+    transform: rotate(35deg);
+  }
+  .radar-blip {
+    animation: none !important;
+    opacity: 0.75;
+  }
+}

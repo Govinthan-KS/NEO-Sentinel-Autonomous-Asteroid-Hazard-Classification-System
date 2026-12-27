@@ -18,6 +18,7 @@ import {
 import { showSuccessToast, showWarningToast, showInfoToast } from '@/utils/toast';
 import { RefreshCw, Copy, AlertTriangle, Lock, Globe, ShieldCheck, Clock } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
+import { authenticatedFetch } from '@/lib/authFetch';
 
 type FreshnessState = 'idle' | 'loading' | 'fresh' | 'stale' | 'unavailable';
 
@@ -105,15 +106,15 @@ async function fetchDashboardEndpoint<T>(
   path: string,
   expectArray: boolean,
   signal: AbortSignal,
-  token?: string
+  expectedUserId: string
 ): Promise<FetchResult<T>> {
   const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:7860';
   const combinedSignal = AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);
-  const response = await fetch(`${baseUrl}/dashboard/${path}`, {
+  const response = await authenticatedFetch(`${baseUrl}/dashboard/${path}`, {
     signal: combinedSignal,
-    ...(token
-      ? { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store' as RequestCache }
-      : { cache: 'no-store' as RequestCache }),
+    cache: 'no-store',
+    expectedUserId,
+    retryOn401: true,
   });
 
   const stale = response.headers.get('X-Telemetry-Stale') === 'true';
@@ -148,13 +149,11 @@ async function fetchDashboardEndpoint<T>(
 }
 
 export function Dashboard() {
-  const { userId, session, loading: authLoading } = useAuth();
+  const { userId, loading: authLoading } = useAuth();
   const activeUserIdRef = useRef<string | null>(userId);
-  const accessTokenRef = useRef<string | null>(session?.access_token ?? null);
 
-  // Keep refs updated silently without triggering unnecessary full reloads on token refresh.
+  // Keep ref updated silently without triggering unnecessary full reloads on token refresh.
   activeUserIdRef.current = userId;
-  accessTokenRef.current = session?.access_token ?? null;
 
   // --- Public Platform Analytics state ---
   const [publicLoading, setPublicLoading] = useState(true);
@@ -227,8 +226,10 @@ export function Dashboard() {
     showInfoToast('Copied to Clipboard', `${type} copied successfully.`);
   };
 
-  // --- Public section individual loaders ---
+  // --- Platform section individual loaders (authenticated) ---
   const fetchChampionOnly = useCallback(async (forceRefresh = false) => {
+    const reqUserId = activeUserIdRef.current;
+    if (!reqUserId) return;
     championAbortRef.current?.abort();
     const controller = new AbortController();
     championAbortRef.current = controller;
@@ -243,9 +244,10 @@ export function Dashboard() {
       const res = await fetchDashboardEndpoint<any>(
         forceRefresh ? 'champion?refresh=true' : 'champion',
         false,
-        controller.signal
+        controller.signal,
+        reqUserId
       );
-      if (controller.signal.aborted || seq !== championSeqRef.current) return;
+      if (controller.signal.aborted || seq !== championSeqRef.current || activeUserIdRef.current !== reqUserId) return;
       if (res.data) {
         setChampion(res.data);
         setChampionMeta({
@@ -262,7 +264,7 @@ export function Dashboard() {
         });
       }
     } catch {
-      if (controller.signal.aborted || seq !== championSeqRef.current) return;
+      if (controller.signal.aborted || seq !== championSeqRef.current || activeUserIdRef.current !== reqUserId) return;
       setChampion(null);
       setChampionMeta({
         state: 'unavailable',
@@ -273,6 +275,8 @@ export function Dashboard() {
   }, []);
 
   const fetchLeaderboardOnly = useCallback(async (forceRefresh = false) => {
+    const reqUserId = activeUserIdRef.current;
+    if (!reqUserId) return;
     leaderboardAbortRef.current?.abort();
     const controller = new AbortController();
     leaderboardAbortRef.current = controller;
@@ -287,9 +291,10 @@ export function Dashboard() {
       const res = await fetchDashboardEndpoint<any[]>(
         forceRefresh ? 'leaderboard?refresh=true' : 'leaderboard',
         true,
-        controller.signal
+        controller.signal,
+        reqUserId
       );
-      if (controller.signal.aborted || seq !== leaderboardSeqRef.current) return;
+      if (controller.signal.aborted || seq !== leaderboardSeqRef.current || activeUserIdRef.current !== reqUserId) return;
       if (res.data) {
         setLeaderboard(res.data);
         setLeaderboardMeta({
@@ -306,7 +311,7 @@ export function Dashboard() {
         });
       }
     } catch {
-      if (controller.signal.aborted || seq !== leaderboardSeqRef.current) return;
+      if (controller.signal.aborted || seq !== leaderboardSeqRef.current || activeUserIdRef.current !== reqUserId) return;
       setLeaderboard([]);
       setLeaderboardMeta({
         state: 'unavailable',
@@ -317,6 +322,8 @@ export function Dashboard() {
   }, []);
 
   const fetchPublicTrends = useCallback(async (daysWindow: DayWindow) => {
+    const reqUserId = activeUserIdRef.current;
+    if (!reqUserId) return;
     publicTrendsAbortRef.current?.abort();
     const controller = new AbortController();
     publicTrendsAbortRef.current = controller;
@@ -327,9 +334,10 @@ export function Dashboard() {
       const res = await fetchDashboardEndpoint<ActivityTrendPoint[]>(
         `trends?days=${daysWindow}`,
         true,
-        controller.signal
+        controller.signal,
+        reqUserId
       );
-      if (controller.signal.aborted || seq !== publicTrendsSeqRef.current) return;
+      if (controller.signal.aborted || seq !== publicTrendsSeqRef.current || activeUserIdRef.current !== reqUserId) return;
       if (res.data) {
         setPublicTrends(res.data);
         setPublicTrendsMeta({ state: 'fresh', updatedAt: res.updatedAt });
@@ -338,26 +346,27 @@ export function Dashboard() {
         setPublicTrendsMeta({
           state: 'unavailable',
           updatedAt: null,
-          errorMessage: 'Public activity trend telemetry is temporarily unavailable.',
+          errorMessage: 'Platform activity trend telemetry is temporarily unavailable.',
         });
       }
     } catch {
-      if (controller.signal.aborted || seq !== publicTrendsSeqRef.current) return;
+      if (controller.signal.aborted || seq !== publicTrendsSeqRef.current || activeUserIdRef.current !== reqUserId) return;
       setPublicTrends([]);
       setPublicTrendsMeta({
         state: 'unavailable',
         updatedAt: null,
-        errorMessage: 'Public activity trend telemetry is temporarily unavailable.',
+        errorMessage: 'Platform activity trend telemetry is temporarily unavailable.',
       });
     } finally {
-      if (seq === publicTrendsSeqRef.current) {
+      if (seq === publicTrendsSeqRef.current && activeUserIdRef.current === reqUserId) {
         setPublicTrendsLoading(false);
       }
     }
   }, []);
 
   const fetchPublicAnalytics = useCallback(
-    async (options: { isManualRefresh?: boolean; daysWindow?: DayWindow } = {}) => {
+    async (reqUserId: string, options: { isManualRefresh?: boolean; daysWindow?: DayWindow } = {}) => {
+      if (!reqUserId) return;
       const { isManualRefresh = false, daysWindow = publicDays } = options;
       publicAbortRef.current?.abort();
       const controller = new AbortController();
@@ -372,13 +381,13 @@ export function Dashboard() {
 
       const suffix = isManualRefresh ? '?refresh=true' : '';
       const [sumRes, trendsRes, champRes, lbRes] = await Promise.allSettled([
-        fetchDashboardEndpoint<any>('summary', false, controller.signal),
-        fetchDashboardEndpoint<ActivityTrendPoint[]>(`trends?days=${daysWindow}`, true, controller.signal),
-        fetchDashboardEndpoint<any>(`champion${suffix}`, false, controller.signal),
-        fetchDashboardEndpoint<any[]>(`leaderboard${suffix}`, true, controller.signal),
+        fetchDashboardEndpoint<any>('summary', false, controller.signal, reqUserId),
+        fetchDashboardEndpoint<ActivityTrendPoint[]>(`trends?days=${daysWindow}`, true, controller.signal, reqUserId),
+        fetchDashboardEndpoint<any>(`champion${suffix}`, false, controller.signal, reqUserId),
+        fetchDashboardEndpoint<any[]>(`leaderboard${suffix}`, true, controller.signal, reqUserId),
       ]);
 
-      if (controller.signal.aborted || seq !== publicSeqRef.current) return;
+      if (controller.signal.aborted || seq !== publicSeqRef.current || activeUserIdRef.current !== reqUserId) return;
 
       const unwrap = <T,>(r: PromiseSettledResult<FetchResult<T>>) =>
         r.status === 'fulfilled' ? r.value : null;
@@ -404,7 +413,7 @@ export function Dashboard() {
         setPublicTrendsMeta({
           state: 'unavailable',
           updatedAt: null,
-          errorMessage: 'Public activity trend telemetry is temporarily unavailable.',
+          errorMessage: 'Platform activity trend telemetry is temporarily unavailable.',
         });
       }
 
@@ -451,9 +460,9 @@ export function Dashboard() {
         ].filter(Boolean) as string[];
 
         if (degraded.length === 0) {
-          showSuccessToast('Public Analytics Synced', 'Global telemetry and model metrics updated.');
+          showSuccessToast('Platform Analytics Synced', 'Platform telemetry and model metrics updated.');
         } else {
-          showWarningToast('Partial Public Sync', `Unavailable or stale: ${degraded.join(', ')}`);
+          showWarningToast('Partial Platform Sync', `Unavailable or stale: ${degraded.join(', ')}`);
         }
       }
     },
@@ -480,8 +489,7 @@ export function Dashboard() {
 
   const fetchPrivateTrends = useCallback(
     async (reqUserId: string, daysWindow: DayWindow) => {
-      const token = accessTokenRef.current;
-      if (!reqUserId || !token) return;
+      if (!reqUserId) return;
 
       privateTrendsAbortRef.current?.abort();
       const controller = new AbortController();
@@ -494,7 +502,7 @@ export function Dashboard() {
           `my/trends?days=${daysWindow}`,
           true,
           controller.signal,
-          token
+          reqUserId
         );
         if (
           controller.signal.aborted ||
@@ -550,8 +558,7 @@ export function Dashboard() {
 
   const fetchPrivateAnalytics = useCallback(
     async (reqUserId: string, options: { isManualRefresh?: boolean; daysWindow?: DayWindow } = {}) => {
-      const token = accessTokenRef.current;
-      if (!reqUserId || !token) return;
+      if (!reqUserId) return;
 
       const { isManualRefresh = false, daysWindow = privateDays } = options;
       privateAbortRef.current?.abort();
@@ -568,9 +575,9 @@ export function Dashboard() {
       setRecentAuthExpired(false);
 
       const [mySumRes, myTrendsRes, recentRes] = await Promise.allSettled([
-        fetchDashboardEndpoint<any>('my/summary', false, controller.signal, token),
-        fetchDashboardEndpoint<ActivityTrendPoint[]>(`my/trends?days=${daysWindow}`, true, controller.signal, token),
-        fetchDashboardEndpoint<any[]>('recent?limit=50', true, controller.signal, token),
+        fetchDashboardEndpoint<any>('my/summary', false, controller.signal, reqUserId),
+        fetchDashboardEndpoint<ActivityTrendPoint[]>(`my/trends?days=${daysWindow}`, true, controller.signal, reqUserId),
+        fetchDashboardEndpoint<any[]>('recent?limit=50', true, controller.signal, reqUserId),
       ]);
 
       // Hard late-response isolation guard: discard immediately if aborted, superseded, or account changed.
@@ -593,7 +600,9 @@ export function Dashboard() {
         rec?.status === 401 ||
         rec?.status === 403 ||
         ms?.status === 401 ||
-        ms?.status === 403;
+        ms?.status === 403 ||
+        mt?.status === 401 ||
+        mt?.status === 403;
 
       if (authFailed) {
         setRecentAuthExpired(true);
@@ -669,48 +678,48 @@ export function Dashboard() {
     [privateDays]
   );
 
-  // Initial mount: load Public Platform Analytics once.
+  // Authenticated lifecycle effect: keyed strictly on userId + authLoading (NOT token refresh churn!).
   useEffect(() => {
-    void fetchPublicAnalytics({ daysWindow: 30 });
+    if (authLoading) return;
+    // Always purge prior account's private client state immediately on logout or account switch.
+    clearPrivateState();
+    publicAbortRef.current?.abort();
+    publicTrendsAbortRef.current?.abort();
+    championAbortRef.current?.abort();
+    leaderboardAbortRef.current?.abort();
+
+    if (userId) {
+      void fetchPublicAnalytics(userId, { daysWindow: publicDays });
+      void fetchPrivateAnalytics(userId, { daysWindow: privateDays });
+    } else {
+      setSummary(null);
+      setPublicTrends([]);
+      setChampion(null);
+      setLeaderboard([]);
+      setPublicLoading(false);
+    }
     return () => {
       publicAbortRef.current?.abort();
       publicTrendsAbortRef.current?.abort();
       championAbortRef.current?.abort();
       leaderboardAbortRef.current?.abort();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Identity lifecycle effect: keyed strictly on userId + authLoading (NOT accessToken refresh churn!).
-  useEffect(() => {
-    if (authLoading) return;
-    // Always purge any prior account's private client state immediately on logout or account switch.
-    clearPrivateState();
-    if (userId && accessTokenRef.current) {
-      void fetchPrivateAnalytics(userId, { daysWindow: privateDays });
-    }
-    return () => {
       privateAbortRef.current?.abort();
       privateTrendsAbortRef.current?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [userId, authLoading]);
 
-  // Tab visibility freshness: non-overlapping refresh only when returning after >60s.
+  // Tab visibility freshness: non-overlapping authenticated refresh only when returning after >60s.
   useEffect(() => {
     const handleVisibilityChange = () => {
       if (document.visibilityState !== 'visible') return;
+      const currentUid = activeUserIdRef.current;
+      if (!currentUid) return;
       const now = Date.now();
       if (!publicRefreshing && now - lastPublicSyncRef.current >= FOCUS_STALE_MS) {
-        void fetchPublicAnalytics({ isManualRefresh: false, daysWindow: publicDays });
+        void fetchPublicAnalytics(currentUid, { isManualRefresh: false, daysWindow: publicDays });
       }
-      const currentUid = activeUserIdRef.current;
-      if (
-        currentUid &&
-        accessTokenRef.current &&
-        !privateRefreshing &&
-        now - lastPrivateSyncRef.current >= FOCUS_STALE_MS
-      ) {
+      if (!privateRefreshing && now - lastPrivateSyncRef.current >= FOCUS_STALE_MS) {
         void fetchPrivateAnalytics(currentUid, { isManualRefresh: false, daysWindow: privateDays });
       }
     };
@@ -856,8 +865,8 @@ export function Dashboard() {
             <button
               type="button"
               onClick={() => {
-                void fetchPublicAnalytics({ isManualRefresh: true });
                 if (userId) {
+                  void fetchPublicAnalytics(userId, { isManualRefresh: true });
                   void fetchPrivateAnalytics(userId, { isManualRefresh: true });
                 }
               }}
@@ -876,20 +885,20 @@ export function Dashboard() {
         </div>
 
         {/* ===================================================================
-            SECTION 1: PUBLIC PLATFORM ANALYTICS
+            SECTION 1: PLATFORM ANALYTICS (AUTHENTICATED SHARED AGGREGATES)
             =================================================================== */}
         <section
-          aria-labelledby="public-analytics-heading"
-          data-testid="public-analytics-section"
+          aria-labelledby="platform-analytics-heading"
+          data-testid="platform-analytics-section"
           className="flex flex-col gap-6"
         >
           <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[rgba(150,190,255,0.14)] pb-4">
             <div>
               <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-[rgba(90,200,250,0.1)] border border-[rgba(90,200,250,0.28)] font-mono text-[10px] tracking-[0.12em] uppercase text-primary-bright mb-2">
-                <Globe size={12} /> Public Scope
+                <Globe size={12} /> Platform Scope
               </div>
-              <h2 id="public-analytics-heading" className="text-[22px] font-bold m-0 text-[#eef3ff]">
-                Public Platform Analytics
+              <h2 id="platform-analytics-heading" className="text-[22px] font-bold m-0 text-[#eef3ff]">
+                Platform Analytics
               </h2>
               <p className="text-xs text-[#8fa3c8] mt-1 mb-0">
                 Privacy-safe aggregate prediction counts, platform activity trends, and MLflow experiment leaderboard — no individual user records.
@@ -897,23 +906,23 @@ export function Dashboard() {
             </div>
             <button
               type="button"
-              onClick={() => void fetchPublicAnalytics({ isManualRefresh: true })}
+              onClick={() => userId && void fetchPublicAnalytics(userId, { isManualRefresh: true })}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[rgba(150,190,255,0.06)] border border-[rgba(150,190,255,0.2)] text-xs font-mono text-[#c7d3ee] hover:text-white hover:border-primary transition-colors"
             >
               <RefreshCw size={13} className={publicRefreshing ? 'animate-spin text-primary-bright' : ''} />
-              Refresh Public
+              Refresh Platform
             </button>
           </div>
 
           {publicError && (
             <GlassCard className="p-6 border-hazard-red/50 bg-hazard-red/10 text-hazard-red flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
-                <h3 className="font-bold mb-1">Public Telemetry Unreachable</h3>
+                <h3 className="font-bold mb-1">Platform Telemetry Unreachable</h3>
                 <p className="text-sm opacity-90 m-0">{publicError}</p>
               </div>
               <button
                 type="button"
-                onClick={() => void fetchPublicAnalytics({ isManualRefresh: true })}
+                onClick={() => userId && void fetchPublicAnalytics(userId, { isManualRefresh: true })}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-hazard-red/20 border border-hazard-red/50 text-xs font-mono text-[#eef3ff] hover:bg-hazard-red/30 transition-colors shrink-0"
               >
                 <RefreshCw size={13} /> Retry
@@ -930,7 +939,7 @@ export function Dashboard() {
                 <AlertTriangle size={18} className="text-anomaly-amber shrink-0 mt-0.5" />
                 <div>
                   <h3 className="font-bold text-anomaly-amber text-sm m-0 mb-0.5">
-                    Partial Public Telemetry Degradation
+                    Partial Platform Telemetry Degradation
                   </h3>
                   <p className="text-xs text-[#eef3ff]/90 m-0">
                     Affected sections: {degradedPublicSections.join(', ')}. Other dashboard sections remain operational.
@@ -939,10 +948,10 @@ export function Dashboard() {
               </div>
               <button
                 type="button"
-                onClick={() => void fetchPublicAnalytics({ isManualRefresh: true })}
+                onClick={() => userId && void fetchPublicAnalytics(userId, { isManualRefresh: true })}
                 className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-[rgba(255,180,84,0.16)] border border-[rgba(255,180,84,0.4)] text-xs font-mono font-semibold text-anomaly-amber hover:bg-[rgba(255,180,84,0.26)] transition-colors shrink-0"
               >
-                <RefreshCw size={13} /> Retry Public Sync
+                <RefreshCw size={13} /> Retry Platform Sync
               </button>
             </GlassCard>
           )}

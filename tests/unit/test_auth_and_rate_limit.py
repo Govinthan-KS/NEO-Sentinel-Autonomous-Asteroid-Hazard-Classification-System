@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import time
 from unittest.mock import MagicMock
 from uuid import uuid4
@@ -25,6 +26,8 @@ def signed_session(monkeypatch):
     client = jwt.PyJWKClient("https://example.supabase.co/local-jwks", cache_jwk_set=False)
     monkeypatch.setattr(auth, "jwks_client", client)
     monkeypatch.setattr(auth, "_next_jwks_lookup", 0.0)
+    monkeypatch.setattr(auth, "_last_jwks_error_until", 0.0)
+    monkeypatch.setattr(auth, "_jwks_refresh_in_progress", False)
     private_key = ec.generate_private_key(ec.SECP256R1())
     public = jwt.algorithms.ECAlgorithm.to_jwk(private_key.public_key(), as_dict=True)
     public.update(kid="signing-key", use="sig", alg="ES256")
@@ -87,6 +90,85 @@ def test_jwks_repeated_unknown_keys_are_throttled(signed_session):
         auth._signing_key("unknown-b")
     assert fetch.call_count == 1
     assert auth._signing_key("signing-key").algorithm_name == "ES256"
+
+
+def test_jwks_single_flight_concurrent_cold_cache_requests(signed_session, monkeypatch):
+    encode, _ = signed_session
+    call_count = 0
+    orig_fetch = auth.jwks_client.fetch_data
+
+    def slow_fetch():
+        nonlocal call_count
+        call_count += 1
+        time.sleep(0.15)
+        return orig_fetch()
+
+    monkeypatch.setattr(auth.jwks_client, "fetch_data", slow_fetch)
+    tokens = [encode() for _ in range(5)]
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        results = list(ex.map(auth._decode_token, tokens))
+
+    assert len(results) == 5
+    assert all(r["role"] == "authenticated" for r in results)
+    assert call_count == 1
+
+
+def test_jwks_key_rotation_recovers_after_cooldown(signed_session, monkeypatch):
+    _, fetch = signed_session
+    assert auth._signing_key("signing-key").key_id == "signing-key"
+    assert fetch.call_count == 1
+
+    # Rotate upstream JWKS to include rotated-key
+    rotated_priv = ec.generate_private_key(ec.SECP256R1())
+    rotated_pub = jwt.algorithms.ECAlgorithm.to_jwk(rotated_priv.public_key(), as_dict=True)
+    rotated_pub.update(kid="rotated-key", use="sig", alg="ES256")
+    fetch.return_value = {"keys": [rotated_pub]}
+
+    # Immediately allowed since previous refresh succeeded with no unknown-kid cooldown
+    key = auth._signing_key("rotated-key")
+    assert key.key_id == "rotated-key"
+    assert fetch.call_count == 2
+
+
+def test_jwks_upstream_outage_returns_503_not_401(signed_session, monkeypatch):
+    encode, fetch = signed_session
+    fetch.side_effect = OSError("network unreachable")
+    monkeypatch.setattr(auth, "_JWKS_FETCH_RETRY_DELAY_SECONDS", 0.01)
+
+    resp = TestClient(app).post(
+        "/predict", json=DUMMY_FEATURES, headers={"Authorization": f"Bearer {encode()}"}
+    )
+    assert resp.status_code == 503
+    assert resp.headers.get("retry-after") == "2"
+    assert fetch.call_count == auth._JWKS_FETCH_MAX_ATTEMPTS
+
+
+def test_jwt_bounded_clock_skew_leeway_accepts_minor_drift_and_rejects_expired(signed_session):
+    encode, _ = signed_session
+    now = int(time.time())
+    # Fresh OAuth token with nbf 3 seconds ahead of container clock succeeds within leeway=10s
+    assert auth._decode_token(encode(nbf=now + 3))["role"] == "authenticated"
+    # Token expired well past leeway still fails with 401
+    resp = TestClient(app).post(
+        "/predict",
+        json=DUMMY_FEATURES,
+        headers={"Authorization": f"Bearer {encode(exp=now - 60)}"},
+    )
+    assert resp.status_code == 401
+
+
+def test_rejected_auth_never_executes_inference_or_telemetry(signed_session, monkeypatch):
+    predictor = MagicMock()
+    monkeypatch.setattr(app.state, "predictor", predictor, raising=False)
+    resp = TestClient(app).post(
+        "/predict?include_explanation=true",
+        json=DUMMY_FEATURES,
+        headers={"Authorization": "Bearer invalid.jwt.token"},
+    )
+    assert resp.status_code == 401
+    predictor.predict.assert_not_called()
+    predictor.predict_and_explain.assert_not_called()
 
 
 def test_authenticated_prediction_limit_uses_subject(signed_session, monkeypatch):
