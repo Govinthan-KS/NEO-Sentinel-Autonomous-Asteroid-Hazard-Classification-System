@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const frontendDir = path.resolve(__dirname, '..');
 
 // Run against the built production bundle (`vite preview`) built with:
 // VITE_SUPABASE_URL=https://phase1-test.supabase.co,
@@ -472,6 +477,198 @@ try {
   assert.deepEqual(memberErrors, [], 'Expected zero uncaught page errors in authenticated dashboard tests');
   await memberCtx.close();
   console.log('PASS 3: authenticated dashboard, empty/single/unavailable chart, exports, isolation & logout redirect');
+
+  // =========================================================================
+  // 4. Deployment resilience: vercel.json SPA/asset routing & cache policy,
+  //    direct route refresh, stale HTML / missing historical assets (404),
+  //    expired-auth blocked JS, visible recovery fallback & recovery reload/reauth
+  // =========================================================================
+  const vercelCfg = JSON.parse(await readFile(path.join(frontendDir, 'vercel.json'), 'utf8'));
+  assert.equal(vercelCfg?.git?.deploymentEnabled?.main, false, 'Vercel Git auto-deploy on main must remain disabled');
+  assert.ok(Array.isArray(vercelCfg.rewrites) && vercelCfg.rewrites.length > 0, 'Expected explicit SPA rewrites');
+  assert.ok(
+    vercelCfg.rewrites.every((r) => r.source !== '/(.*)' && r.source !== '/:path*'),
+    'Catch-all rewrite /(.*) must not intercept missing static assets'
+  );
+
+  // Convert Vercel :param(regex) sources into standard anchored RegExps for verification
+  const compileVercelSource = (src) => {
+    const pattern = src
+      .replace(/:([A-Za-z0-9_]+)\(([^)]+)\)/g, '($2)')
+      .replace(/\//g, '\\/');
+    return new RegExp(`^${pattern}$`);
+  };
+  const rewriteMatchers = vercelCfg.rewrites.map((r) => ({
+    re: compileVercelSource(r.source),
+    dest: r.destination,
+  }));
+  const headerMatchers = (vercelCfg.headers || []).map((h) => ({
+    re: compileVercelSource(h.source),
+    headers: Object.fromEntries((h.headers || []).map((kv) => [kv.key.toLowerCase(), kv.value])),
+  }));
+
+  const validSpaRoutes = [
+    '/login',
+    '/about',
+    '/predict',
+    '/dashboard',
+    '/profile',
+    '/privacy',
+    '/terms',
+    '/license',
+    '/contact',
+  ];
+  for (const routePath of validSpaRoutes) {
+    assert.ok(
+      rewriteMatchers.some((m) => m.re.test(routePath) && m.dest === '/index.html'),
+      `Expected valid SPA route ${routePath} to rewrite to /index.html`
+    );
+    const htmlCacheHeader = headerMatchers.find((m) => m.re.test(routePath))?.headers['cache-control'] || '';
+    assert.match(
+      htmlCacheHeader,
+      /no-cache.*no-store|no-store.*no-cache/i,
+      `Expected no-store/no-cache HTML Cache-Control on ${routePath}, got "${htmlCacheHeader}"`
+    );
+  }
+  for (const rootHtmlPath of ['/', '/index.html']) {
+    const rootCacheHeader = headerMatchers.find((m) => m.re.test(rootHtmlPath))?.headers['cache-control'] || '';
+    assert.match(rootCacheHeader, /no-store/i, `Expected no-store Cache-Control on ${rootHtmlPath}`);
+  }
+
+  const missingStaticPaths = [
+    '/assets/index-DYCMJn_9.js',
+    '/assets/index-DiyLFuFJ.css',
+    '/assets/nonexistent.js',
+    '/favicon.ico',
+    '/robots.txt',
+    '/app.js',
+  ];
+  for (const assetPath of missingStaticPaths) {
+    assert.ok(
+      !rewriteMatchers.some((m) => m.re.test(assetPath)),
+      `Missing static asset ${assetPath} must NOT rewrite to /index.html`
+    );
+  }
+
+  // Verify built dist/assets/ files are strictly content-hashed and match immutable caching,
+  // while unhashed root assets (e.g., /favicon.svg) do NOT receive immutable caching.
+  const builtAssets = await readdir(path.join(frontendDir, 'dist', 'assets'));
+  assert.ok(builtAssets.length >= 2, 'Expected built JS and CSS assets under dist/assets');
+  for (const fname of builtAssets) {
+    assert.match(fname, /-[A-Za-z0-9_-]{8,}\.[a-z0-9]+$/, `Expected content-hashed asset filename, got ${fname}`);
+    const cc = headerMatchers.find((m) => m.re.test(`/assets/${fname}`))?.headers['cache-control'] || '';
+    assert.match(cc, /immutable/i, `Expected immutable caching for hashed asset /assets/${fname}`);
+  }
+  for (const unhashedPath of ['/favicon.svg', '/icons.svg', '/assets/unhashed.js']) {
+    const cc = headerMatchers.find((m) => m.re.test(unhashedPath))?.headers['cache-control'] || '';
+    assert.doesNotMatch(cc, /immutable/i, `Unhashed asset ${unhashedPath} must NOT receive immutable caching`);
+  }
+
+  // Direct route navigation & hard refresh must mount cleanly and remove startup-recovery
+  const navCtx = await browser.newContext();
+  const navPage = await navCtx.newPage();
+  const navErrors = [];
+  navPage.on('pageerror', (err) => navErrors.push(String(err)));
+  await mockApi(navPage);
+  for (const directRoute of ['/', '/about', '/login']) {
+    await navPage.goto(app + directRoute, { waitUntil: 'networkidle' });
+    await navPage.reload({ waitUntil: 'networkidle' });
+    assert.equal(
+      await navPage.getByTestId('startup-recovery').count(),
+      0,
+      `Healthy mount on ${directRoute} must remove pre-mount startup-recovery element`
+    );
+    const bodyTextLen = await navPage.evaluate(() => (document.body.innerText || '').trim().length);
+    assert.ok(bodyTextLen > 100, `Expected visible content on refreshed ${directRoute}`);
+  }
+  assert.deepEqual(navErrors, [], 'Expected zero uncaught page errors on direct navigation and refresh');
+  await navCtx.close();
+
+  // Stale HTML referencing historical missing JS/CSS (404) -> visible recovery fallback -> clean manual reload recovery
+  const staleCtx = await browser.newContext();
+  const stalePage = await staleCtx.newPage();
+  await mockApi(stalePage);
+  const builtIndexHtml = await readFile(path.join(frontendDir, 'dist', 'index.html'), 'utf8');
+  const staleIndexHtml = builtIndexHtml
+    .replace(/\/assets\/index-[A-Za-z0-9_-]+\.js/g, '/assets/index-DYCMJn_9.js')
+    .replace(/\/assets\/index-[A-Za-z0-9_-]+\.css/g, '/assets/index-DiyLFuFJ.css');
+
+  let serveStaleHtml = true;
+  let staleDocRequests = 0;
+  await stalePage.route(`${app}/`, async (route) => {
+    staleDocRequests++;
+    if (serveStaleHtml) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        headers: { 'Cache-Control': 'no-cache, no-store, must-revalidate' },
+        body: staleIndexHtml,
+      });
+    } else {
+      await route.continue();
+    }
+  });
+  await stalePage.route(`${app}/assets/index-DYCMJn_9.js`, (route) =>
+    route.fulfill({ status: 404, contentType: 'text/plain', body: 'Not Found' })
+  );
+  await stalePage.route(`${app}/assets/index-DiyLFuFJ.css`, (route) =>
+    route.fulfill({ status: 404, contentType: 'text/plain', body: 'Not Found' })
+  );
+
+  await stalePage.goto(app + '/', { waitUntil: 'domcontentloaded' });
+  const recoveryPanel = stalePage.getByTestId('startup-recovery');
+  await recoveryPanel.waitFor({ state: 'visible', timeout: 5000 });
+  const recoveryText = await recoveryPanel.innerText();
+  assert.match(recoveryText, /Application failed to initialize/i);
+  assert.match(recoveryText, /Reload/i);
+  assert.match(recoveryText, /Re-authenticate|sign in/i);
+  assert.doesNotMatch(recoveryText, /eyJ|dpl_|prj_|supabase\.co|hf\.space|Bearer/i, 'Recovery UI must not leak sensitive data');
+  const recoveryBox = await recoveryPanel.boundingBox();
+  assert.ok(recoveryBox && recoveryBox.width > 200 && recoveryBox.height > 150, 'Recovery fallback must be visibly laid out');
+
+  // Confirm no automatic reload loop occurs while waiting
+  const requestsAfterFailure = staleDocRequests;
+  await stalePage.waitForTimeout(1200);
+  assert.equal(staleDocRequests, requestsAfterFailure, 'Startup recovery must NEVER trigger an automatic reload loop');
+
+  // Recover via user-initiated Reload Page button after fresh HTML is served
+  serveStaleHtml = false;
+  await stalePage.getByTestId('startup-recovery-reload').click();
+  await stalePage.getByRole('heading', { name: /Real-time PHA classification/i }).waitFor({ timeout: 8000 });
+  assert.equal(await stalePage.getByTestId('startup-recovery').count(), 0);
+  await staleCtx.close();
+
+  // Blocked main JS module (simulating expired Vercel auth 302 CORS block) -> visible fallback -> reauth link recovery
+  const blockedCtx = await browser.newContext();
+  const blockedPage = await blockedCtx.newPage();
+  await mockApi(blockedPage);
+  await blockedPage.addInitScript(() => {
+    window.__NEO_STARTUP_TIMEOUT_MS = 600;
+  });
+
+  let blockJsBundle = true;
+  await blockedPage.route(`${app}/assets/*.js`, async (route) => {
+    if (blockJsBundle) {
+      await route.abort('failed');
+    } else {
+      await route.continue();
+    }
+  });
+
+  await blockedPage.goto(app + '/about', { waitUntil: 'domcontentloaded' });
+  await blockedPage.getByTestId('startup-recovery').waitFor({ state: 'visible', timeout: 5000 });
+  const blockedBox = await blockedPage.getByTestId('startup-recovery').boundingBox();
+  assert.ok(blockedBox && blockedBox.width > 200 && blockedBox.height > 150, 'Blocked-JS recovery UI must be visibly rendered');
+
+  // Restore auth/bundle availability and click Return Home & Re-authenticate
+  blockJsBundle = false;
+  await blockedPage.getByTestId('startup-recovery-reauth').click();
+  await blockedPage.waitForURL(`${app}/`, { timeout: 8000 });
+  await blockedPage.getByRole('heading', { name: /Real-time PHA classification/i }).waitFor({ timeout: 8000 });
+  assert.equal(await blockedPage.getByTestId('startup-recovery').count(), 0);
+  await blockedCtx.close();
+
+  console.log('PASS 4: vercel.json SPA/asset/cache policy, missing 404 assets, stale HTML, blocked JS & recovery reload/reauth');
 } finally {
   await browser.close();
 }

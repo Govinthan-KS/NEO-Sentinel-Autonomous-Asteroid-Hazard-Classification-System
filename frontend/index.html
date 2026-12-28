@@ -5,9 +5,233 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>frontend</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        min-height: 100%;
+        background-color: #05070d;
+        color: #eef3ff;
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      }
+      #neo-startup-recovery[hidden] {
+        display: none !important;
+      }
+      .neo-recovery-shell {
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        box-sizing: border-box;
+        background: radial-gradient(circle at top, rgba(90, 200, 250, 0.12), #05070d 60%);
+      }
+      .neo-recovery-card {
+        width: 100%;
+        max-width: 520px;
+        padding: 32px;
+        border-radius: 16px;
+        background: rgba(13, 19, 36, 0.88);
+        border: 1px solid rgba(150, 190, 255, 0.24);
+        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+      }
+      .neo-recovery-pill {
+        display: inline-block;
+        padding: 4px 10px;
+        border-radius: 999px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 11px;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        color: #8fe0ff;
+        background: rgba(90, 200, 250, 0.12);
+        border: 1px solid rgba(90, 200, 250, 0.32);
+        margin-bottom: 16px;
+      }
+      .neo-recovery-title {
+        margin: 0 0 10px;
+        font-size: 22px;
+        line-height: 1.3;
+        font-weight: 700;
+        color: #eef3ff;
+      }
+      .neo-recovery-copy {
+        margin: 0 0 16px;
+        font-size: 14px;
+        line-height: 1.6;
+        color: #a9b8d9;
+      }
+      .neo-recovery-steps {
+        margin: 0 0 22px;
+        padding-left: 18px;
+        font-size: 13px;
+        line-height: 1.65;
+        color: #8fa3c8;
+      }
+      .neo-recovery-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+      .neo-recovery-btn {
+        appearance: none;
+        cursor: pointer;
+        text-decoration: none;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 10px 18px;
+        border-radius: 10px;
+        font-size: 14px;
+        font-weight: 600;
+        transition: border-color 150ms ease, background-color 150ms ease;
+      }
+      .neo-recovery-btn-primary {
+        color: #eef3ff;
+        background: rgba(90, 200, 250, 0.2);
+        border: 1px solid rgba(90, 200, 250, 0.45);
+      }
+      .neo-recovery-btn-primary:hover {
+        background: rgba(90, 200, 250, 0.3);
+      }
+      .neo-recovery-btn-secondary {
+        color: #c7d3ee;
+        background: rgba(120, 170, 255, 0.08);
+        border: 1px solid rgba(150, 190, 255, 0.25);
+      }
+      .neo-recovery-btn-secondary:hover {
+        border-color: rgba(150, 190, 255, 0.5);
+      }
+    </style>
+    <script>
+      (function () {
+        var mounted = false;
+        var failed = false;
+        var timer = null;
+
+        function revealRecovery() {
+          if (mounted) return;
+          var panel = document.getElementById('neo-startup-recovery');
+          if (panel) {
+            panel.hidden = false;
+            panel.setAttribute('data-recovery-visible', 'true');
+          }
+        }
+
+        function markStartupFailure() {
+          if (mounted) return;
+          failed = true;
+          if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', revealRecovery, { once: true });
+          } else {
+            revealRecovery();
+          }
+        }
+
+        function onResourceError(event) {
+          if (mounted) return;
+          var target = event && event.target;
+          if (target && target.tagName === 'SCRIPT') {
+            markStartupFailure();
+          }
+        }
+
+        window.addEventListener('error', onResourceError, true);
+        window.addEventListener('vite:preloadError', markStartupFailure);
+
+        window.__neoAppMounted = function () {
+          if (mounted) return;
+          mounted = true;
+          if (timer !== null) {
+            window.clearTimeout(timer);
+            timer = null;
+          }
+          window.removeEventListener('error', onResourceError, true);
+          window.removeEventListener('vite:preloadError', markStartupFailure);
+          var panel = document.getElementById('neo-startup-recovery');
+          if (panel && panel.parentNode) {
+            panel.parentNode.removeChild(panel);
+          }
+        };
+
+        var timeoutMs =
+          typeof window.__NEO_STARTUP_TIMEOUT_MS === 'number' &&
+          window.__NEO_STARTUP_TIMEOUT_MS > 0
+            ? window.__NEO_STARTUP_TIMEOUT_MS
+            : 4000;
+
+        timer = window.setTimeout(function () {
+          if (!mounted) {
+            revealRecovery();
+          }
+        }, timeoutMs);
+
+        document.addEventListener(
+          'DOMContentLoaded',
+          function () {
+            if (failed && !mounted) {
+              revealRecovery();
+            }
+            var reloadBtn = document.getElementById('neo-startup-reload-btn');
+            if (reloadBtn) {
+              reloadBtn.addEventListener('click', function () {
+                window.location.reload();
+              });
+            }
+          },
+          { once: true }
+        );
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
+    <div id="neo-startup-recovery" data-testid="startup-recovery" role="alert" hidden>
+      <div class="neo-recovery-shell">
+        <div class="neo-recovery-card">
+          <div class="neo-recovery-pill">Startup Recovery</div>
+          <h1 class="neo-recovery-title">Application failed to initialize</h1>
+          <p class="neo-recovery-copy">
+            The NEO-Sentinel interface could not finish loading. This can occur after a recent
+            deployment update or if your access session needs to be refreshed.
+          </p>
+          <ol class="neo-recovery-steps">
+            <li>Reload the page to fetch the latest application bundle (or press Ctrl+Shift+R / Cmd+Shift+R).</li>
+            <li>If prompted to sign in again, complete authentication and reopen the application.</li>
+            <li>If the screen stays stuck, open a fresh browser tab or private window.</li>
+          </ol>
+          <div class="neo-recovery-actions">
+            <button
+              type="button"
+              id="neo-startup-reload-btn"
+              data-testid="startup-recovery-reload"
+              class="neo-recovery-btn neo-recovery-btn-primary"
+            >
+              Reload Page
+            </button>
+            <a
+              href="/"
+              data-testid="startup-recovery-reauth"
+              class="neo-recovery-btn neo-recovery-btn-secondary"
+            >
+              Return Home &amp; Re-authenticate
+            </a>
+          </div>
+        </div>
+      </div>
+    </div>
+    <noscript>
+      <div class="neo-recovery-shell">
+        <div class="neo-recovery-card">
+          <div class="neo-recovery-pill">JavaScript Required</div>
+          <h1 class="neo-recovery-title">Enable JavaScript to run NEO-Sentinel</h1>
+          <p class="neo-recovery-copy">
+            NEO-Sentinel requires JavaScript to initialize the telemetry dashboard and prediction
+            interface. Enable JavaScript in your browser settings and reload this page.
+          </p>
+        </div>
+      </div>
+    </noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
