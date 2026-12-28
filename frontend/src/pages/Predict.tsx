@@ -332,52 +332,56 @@ export function Predict() {
 
             {prediction && !loading && (
               <>
-                {/* PHA Classification Outcome Card */}
+                {/* PHA Classification Outcome Card — original lime-green for non-PHA, red for PHA */}
                 <div
+                  data-testid="prediction-result-card"
+                  data-outcome={prediction.isHazardous ? 'pha' : 'non-pha'}
                   className="p-6 sm:p-[30px] rounded-[20px] border shadow-[0_0_40px_rgba(0,0,0,0.1)] flex flex-col sm:flex-row items-center justify-between gap-6 sm:gap-[30px] text-center sm:text-left transition-colors"
                   style={{
-                    backgroundColor: prediction.isHazardous ? 'rgba(255,84,112,0.09)' : 'rgba(90,200,250,0.08)',
-                    borderColor: prediction.isHazardous ? 'rgba(255,84,112,0.35)' : 'rgba(90,200,250,0.32)',
-                    boxShadow: prediction.isHazardous ? '0 0 40px rgba(255,84,112,0.12)' : '0 0 40px rgba(90,200,250,0.1)'
+                    backgroundColor: prediction.isHazardous ? 'rgba(255,84,112,0.09)' : 'rgba(163,230,53,0.07)',
+                    borderColor: prediction.isHazardous ? 'rgba(255,84,112,0.35)' : 'rgba(163,230,53,0.3)',
+                    boxShadow: prediction.isHazardous ? '0 0 40px rgba(255,84,112,0.12)' : '0 0 40px rgba(163,230,53,0.1)'
                   }}
                 >
                   <div>
                     <div
                       className="font-mono text-[11px] tracking-[0.14em] uppercase mb-2.5"
-                      style={{ color: prediction.isHazardous ? 'var(--hazard-red)' : 'var(--primary-bright)' }}
+                      style={{ color: prediction.isHazardous ? 'var(--hazard-red)' : 'var(--accent-lime)' }}
                     >
-                      PHA Classification Outcome
+                      PHA Classification Result
                     </div>
                     <div className="text-[26px] sm:text-[30px] font-bold text-text-primary mb-2" data-testid="prediction-outcome">
                       {prediction.isHazardous ? 'Predicted PHA' : 'Predicted non-PHA'}
                     </div>
                     <div className="flex flex-wrap justify-center sm:justify-start gap-x-5 gap-y-1.5 text-sm text-[#c7d3ee] mb-2">
                       <span>
-                        Model Score P(PHA):{' '}
+                        Model Confidence:{' '}
                         <span
                           className="font-mono font-semibold"
-                          style={{ color: prediction.isHazardous ? 'var(--hazard-red)' : 'var(--primary-bright)' }}
+                          style={{ color: prediction.isHazardous ? 'var(--hazard-red)' : 'var(--accent-lime)' }}
                         >
-                          {(prediction.phaProbability * 100).toFixed(1)}%
+                          {(prediction.confidence * 100).toFixed(1)}%
                         </span>
                       </span>
                       <span>
-                        Classification Confidence:{' '}
+                        PHA Model Score:{' '}
                         <span className="font-mono font-semibold text-[#eef3ff]">
-                          {(prediction.confidence * 100).toFixed(1)}%
+                          {(prediction.phaProbability * 100).toFixed(1)}%
                         </span>
                       </span>
                     </div>
                     <p className="text-[11px] text-[#8fa3c8] font-mono m-0 leading-relaxed">
-                      Uncalibrated legacy model score for NASA&apos;s PHA designation — not a calibrated probability and not an Earth-impact probability.
+                      Uncalibrated PHA model score — not a calibrated probability or Earth-impact probability.
                     </p>
                   </div>
-                  <AnimatedGauge
-                    value={prediction.confidence}
-                    size={120}
-                    strokeWidth={10}
-                    color={prediction.isHazardous ? "var(--hazard-red)" : "var(--primary)"}
-                  />
+                  <div data-testid="prediction-confidence-gauge" data-gauge-color={prediction.isHazardous ? 'hazard-red' : 'accent-lime'}>
+                    <AnimatedGauge
+                      value={prediction.confidence}
+                      size={120}
+                      strokeWidth={10}
+                      color={prediction.isHazardous ? "var(--hazard-red)" : "var(--accent-lime)"}
+                    />
+                  </div>
                 </div>
 
                 {/* Independent Anomaly Detection Card */}
@@ -386,13 +390,13 @@ export function Predict() {
                     <span
                       className="w-2.5 h-2.5 rounded-full shrink-0"
                       style={{
-                        backgroundColor: prediction.isAnomaly ? 'var(--anomaly-amber)' : 'var(--primary)',
-                        boxShadow: `0 0 10px ${prediction.isAnomaly ? 'var(--anomaly-amber)' : 'var(--primary)'}`
+                        backgroundColor: prediction.isAnomaly ? 'var(--anomaly-amber)' : 'var(--accent-lime)',
+                        boxShadow: `0 0 10px ${prediction.isAnomaly ? 'var(--anomaly-amber)' : 'var(--accent-lime)'}`
                       }}
                     ></span>
                     <div>
                       <div className="text-[10px] font-mono uppercase tracking-wider text-[#7c93bc]">
-                        Separate Unsupervised Anomaly Detection (Isolation Forest)
+                        Independent Anomaly Detection (Isolation Forest)
                       </div>
                       <div className="text-sm font-semibold text-text-primary">
                         {prediction.isAnomaly ? 'Outlier Profile Flagged' : 'Within Nominal Training Profile'}
@@ -411,16 +415,16 @@ export function Predict() {
                   </div>
                 </div>
 
-                {/* SHAP Card */}
+                {/* SHAP Card — chart first, concise wording, expandable technical details */}
                 <GlassCard className="p-7">
                   <div className="flex flex-wrap items-baseline justify-between gap-2 mb-1.5">
                     <h3 className="text-base font-bold m-0 text-[#eef3ff]">SHAP Feature Contributions</h3>
                     <span className="font-mono text-[11px] text-[#c7d3ee]">
-                      <span className="text-primary-bright">← Predicted non-PHA</span> · <span className="text-hazard-red">Predicted PHA →</span>
+                      <span className="text-primary-bright">← non-PHA</span> · <span className="text-hazard-red">PHA →</span>
                     </span>
                   </div>
-                  <p className="text-[13px] text-[#c7d3ee] m-0 mb-5">
-                    Signed per-feature contributions to the model&apos;s PHA class output. Positive (red) bars increase P(PHA); negative (blue) bars decrease P(PHA).
+                  <p className="text-[13px] text-[#a9b8d9] m-0 mb-5">
+                    Signed feature impacts on the PHA model score — blue decreases P(PHA), red increases P(PHA).
                   </p>
 
                   {explanations && (
