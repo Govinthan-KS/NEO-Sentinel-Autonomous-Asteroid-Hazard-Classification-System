@@ -148,6 +148,7 @@ try {
   const predictTokens = [];
   let forceFirstPredict401 = true;
   let forcePredict500 = false;
+  let predictNonPhaMode = false;
 
   await mockSupabaseAuth(oauthPage, () => activeTokenSession, () => {
     refreshCalls++;
@@ -165,6 +166,27 @@ try {
       }
       if (forcePredict500) {
         return { status: 500, json: { error: 'InternalServerError', message: 'Upstream failure' } };
+      }
+      if (predictNonPhaMode) {
+        return {
+          status: 200,
+          json: {
+            is_hazardous: false,
+            confidence: 0.86,
+            pha_probability: 0.14,
+            is_anomaly: false,
+            anomaly_score: 0.182,
+            model_alias: 'champion',
+            model_version: '18',
+            model_run_id: 'sample-run',
+            base_value: 0.5,
+            output_space: 'probability',
+            explanations: [
+              { feature_name: 'num__absolute_magnitude_h', feature_value: 24.1, shap_contribution: -0.36 },
+              { feature_name: 'num__miss_distance_km', feature_value: 42000000, shap_contribution: 0.0 },
+            ],
+          },
+        };
       }
       return null;
     },
@@ -233,6 +255,42 @@ try {
   assert.equal(shapGeom.posBg, 'rgb(255, 84, 112)');
   assert.ok(shapGeom.negValRect.right <= shapGeom.negBarRect.left + 2);
   assert.ok(shapGeom.posValRect.left >= shapGeom.posBarRect.right - 2);
+
+  // Verify PHA result card uses red styling & Technical Details is collapsed by default then expands cleanly
+  const phaCard = oauthPage.getByTestId('prediction-result-card');
+  assert.equal(await phaCard.getAttribute('data-outcome'), 'pha');
+  assert.equal(
+    await oauthPage.getByTestId('prediction-confidence-gauge').getAttribute('data-gauge-color'),
+    'hazard-red'
+  );
+  assert.equal(await oauthPage.getByTestId('shap-technical-details').count(), 0, 'Technical Details must start collapsed');
+  await oauthPage.getByTestId('shap-technical-details-toggle').click();
+  await oauthPage.getByTestId('shap-technical-details').waitFor({ timeout: 3000 });
+  const techText = await oauthPage.getByTestId('shap-technical-details').innerText();
+  assert.match(techText, /Baseline P\(PHA\)/i);
+  assert.match(techText, /Sum of Contributions/i);
+  assert.match(techText, /Reconstructed P\(PHA\)/i);
+  assert.match(techText, /probability/i);
+
+  // Verify Predicted non-PHA restores original lime-green card & green gauge ring while SHAP remains cyan/red
+  predictNonPhaMode = true;
+  await oauthPage.getByRole('button', { name: 'Run Prediction' }).click();
+  await oauthPage.getByTestId('prediction-outcome').filter({ hasText: 'Predicted non-PHA' }).waitFor({ timeout: 8000 });
+  const nonPhaCard = oauthPage.getByTestId('prediction-result-card');
+  assert.equal(await nonPhaCard.getAttribute('data-outcome'), 'non-pha');
+  const nonPhaBg = await nonPhaCard.evaluate((el) => getComputedStyle(el).backgroundColor);
+  assert.equal(nonPhaBg, 'rgba(163, 230, 53, 0.07)', `Expected lime-green non-PHA card tint, got ${nonPhaBg}`);
+  assert.equal(
+    await oauthPage.getByTestId('prediction-confidence-gauge').getAttribute('data-gauge-color'),
+    'accent-lime'
+  );
+  await oauthPage.getByTestId('shap-additivity-badge').filter({ hasText: 'Additivity verified' }).waitFor();
+  const nonPhaNegBarColor = await oauthPage.evaluate(() => {
+    const bar = document.querySelector('[data-shap-bar-for="absolute_magnitude_h"]');
+    return bar ? getComputedStyle(bar).backgroundColor : null;
+  });
+  assert.equal(nonPhaNegBarColor, 'rgb(90, 200, 250)', 'Negative SHAP bar must remain cyan on non-PHA predictions');
+  predictNonPhaMode = false;
 
   // Verify ambiguous HTTP 500 is NEVER retried automatically
   forcePredict500 = true;
