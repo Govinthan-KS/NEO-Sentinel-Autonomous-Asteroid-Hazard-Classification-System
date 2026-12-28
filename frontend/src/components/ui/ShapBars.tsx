@@ -1,4 +1,6 @@
+import { useState } from "react";
 import { motion } from "framer-motion";
+import { ChevronDown, ChevronUp } from "lucide-react";
 
 export interface ShapFeature {
   name: string;
@@ -54,6 +56,8 @@ export function ShapBars({
   outputSpace,
   actualPhaProbability,
 }: ShapBarsProps) {
+  const [showTechnicalDetails, setShowTechnicalDetails] = useState(false);
+
   const displayFeatures = features.map((f) => {
     const cleaned = f.name.replace(/^(num__|cat__)/, "");
     return {
@@ -86,75 +90,11 @@ export function ShapBars({
       ? Math.abs(reconstructed - actualPhaProbability)
       : null;
 
+  const hasTechnicalDetails = baseValue != null || outputSpace != null;
+
   return (
-    <div className="w-full relative py-2" data-testid="shap-bars">
-      {/* Baseline, sum, and additivity verification header */}
-      {(baseValue != null || outputSpace) && (
-        <div
-          className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-5 p-3.5 rounded-xl bg-[rgba(120,170,255,0.05)] border border-[rgba(150,190,255,0.14)] text-[11px] font-mono text-[#8fa3c8]"
-          data-testid="shap-summary"
-        >
-          <div>
-            <div className="uppercase tracking-wider text-[10px] text-[#7c93bc] mb-0.5">
-              {isProbabilitySpace ? "Baseline P(PHA)" : "Base Value"}
-            </div>
-            <div className="text-[#eef3ff] font-semibold text-xs">
-              {baseValue != null
-                ? isProbabilitySpace
-                  ? `${baseValue.toFixed(4)} (${(baseValue * 100).toFixed(1)}%)`
-                  : baseValue.toFixed(4)
-                : "—"}
-            </div>
-          </div>
-
-          <div>
-            <div className="uppercase tracking-wider text-[10px] text-[#7c93bc] mb-0.5">
-              Sum of SHAP Contributions
-            </div>
-            <div
-              className="font-semibold text-xs"
-              style={{
-                color: shapSum > 0 ? "var(--hazard-red)" : "var(--primary)",
-              }}
-            >
-              {formatSigned(shapSum, 4)}
-            </div>
-          </div>
-
-          <div>
-            <div className="uppercase tracking-wider text-[10px] text-[#7c93bc] mb-0.5">
-              {isProbabilitySpace
-                ? "Reconstructed P(PHA)"
-                : `Reconstructed (${spaceLabel})`}
-            </div>
-            <div className="text-[#eef3ff] font-semibold text-xs flex flex-wrap items-center gap-2">
-              <span>
-                {reconstructed != null
-                  ? isProbabilitySpace
-                    ? `${reconstructed.toFixed(4)} (${(reconstructed * 100).toFixed(1)}%)`
-                    : reconstructed.toFixed(4)
-                  : "—"}
-              </span>
-              {additivityDelta != null && (
-                <span
-                  data-testid="shap-additivity-badge"
-                  className={`px-1.5 py-0.5 rounded text-[10px] border ${
-                    additivityDelta < 0.001
-                      ? "bg-[rgba(90,200,250,0.12)] border-[rgba(90,200,250,0.35)] text-primary-bright"
-                      : "bg-[rgba(255,180,84,0.14)] border-[rgba(255,180,84,0.35)] text-anomaly-amber"
-                  }`}
-                >
-                  {additivityDelta < 0.001
-                    ? "Additivity verified"
-                    : `Δ=${additivityDelta.toFixed(4)}`}
-                </span>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Diverging Horizontal Bar Chart */}
+    <div className="w-full relative py-1" data-testid="shap-bars">
+      {/* Primary Visual: Diverging Horizontal Bar Chart */}
       <div className="relative">
         <div className="flex flex-col gap-3.5 relative z-10">
           {displayFeatures.map((feature, i) => {
@@ -163,7 +103,7 @@ export function ShapBars({
               (Math.abs(feature.value) / scaleMax) * MAX_BAR_HALF_PERCENT,
               MAX_BAR_HALF_PERCENT
             );
-            // Restored original palette: red/pink for PHA push (> 0), blue/cyan for non-PHA push (<= 0).
+            // Cyan (--primary) for non-PHA push (<= 0), red/pink (--hazard-red) for PHA push (> 0).
             const barColor = isPositivePush
               ? "var(--hazard-red)"
               : "var(--primary)";
@@ -200,7 +140,7 @@ export function ShapBars({
                     <div className="absolute inset-y-0 left-[86%] w-px border-l border-dashed border-[rgba(150,190,255,0.07)]" />
                   </div>
 
-                  {/* Left half: <= 0 pushes toward Predicted non-PHA (label sits at outer left bar end) */}
+                  {/* Left half: <= 0 pushes toward Predicted non-PHA (label at outer left bar end) */}
                   <div className="w-1/2 flex justify-end items-center pr-0.5 min-w-0 relative z-10 gap-1.5">
                     {!isPositivePush && (
                       <>
@@ -236,7 +176,7 @@ export function ShapBars({
                   {/* Center zero-axis line */}
                   <div className="w-px h-full bg-[rgba(150,190,255,0.38)] shrink-0 z-20" />
 
-                  {/* Right half: > 0 pushes toward Predicted PHA (label sits at outer right bar end) */}
+                  {/* Right half: > 0 pushes toward Predicted PHA (label at outer right bar end) */}
                   <div className="w-1/2 flex justify-start items-center pl-0.5 min-w-0 relative z-10 gap-1.5">
                     {isPositivePush && (
                       <>
@@ -304,12 +244,105 @@ export function ShapBars({
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 mt-2.5 text-[10px] font-mono uppercase tracking-wider text-[#7c93bc]">
               <span className="text-primary-bright">← Toward Predicted non-PHA</span>
-              <span>Output space: {spaceLabel}</span>
               <span className="text-hazard-red">Toward Predicted PHA →</span>
             </div>
           </div>
         </div>
       </div>
+
+      {/* Compact Verification Footer + Expandable Technical Details */}
+      {(additivityDelta != null || hasTechnicalDetails) && (
+        <div className="mt-5 pt-4 border-t border-[rgba(150,190,255,0.12)]">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              {additivityDelta != null && (
+                <span
+                  data-testid="shap-additivity-badge"
+                  className={`px-2 py-0.5 rounded text-[11px] font-mono border ${
+                    additivityDelta < 0.001
+                      ? "bg-[rgba(163,230,53,0.1)] border-[rgba(163,230,53,0.32)] text-accent-bright"
+                      : "bg-[rgba(255,180,84,0.14)] border-[rgba(255,180,84,0.35)] text-anomaly-amber"
+                  }`}
+                >
+                  {additivityDelta < 0.001
+                    ? "Additivity verified"
+                    : `Δ=${additivityDelta.toFixed(4)}`}
+                </span>
+              )}
+            </div>
+
+            {hasTechnicalDetails && (
+              <button
+                type="button"
+                aria-expanded={showTechnicalDetails}
+                data-testid="shap-technical-details-toggle"
+                onClick={() => setShowTechnicalDetails((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[rgba(150,190,255,0.06)] border border-[rgba(150,190,255,0.18)] text-[11px] font-mono text-[#a9b8d9] hover:text-[#eef3ff] hover:border-[rgba(150,190,255,0.35)] transition-colors"
+              >
+                Technical Details
+                {showTechnicalDetails ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              </button>
+            )}
+          </div>
+
+          {hasTechnicalDetails && showTechnicalDetails && (
+            <div
+              data-testid="shap-technical-details"
+              className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mt-3.5 p-3.5 rounded-xl bg-[rgba(120,170,255,0.05)] border border-[rgba(150,190,255,0.14)] text-[11px] font-mono text-[#8fa3c8]"
+            >
+              <div>
+                <div className="uppercase tracking-wider text-[10px] text-[#7c93bc] mb-0.5">
+                  {isProbabilitySpace ? "Baseline P(PHA)" : "Base Value"}
+                </div>
+                <div className="text-[#eef3ff] font-semibold text-xs">
+                  {baseValue != null
+                    ? isProbabilitySpace
+                      ? `${baseValue.toFixed(4)} (${(baseValue * 100).toFixed(1)}%)`
+                      : baseValue.toFixed(4)
+                    : "—"}
+                </div>
+              </div>
+
+              <div>
+                <div className="uppercase tracking-wider text-[10px] text-[#7c93bc] mb-0.5">
+                  Sum of Contributions
+                </div>
+                <div
+                  className="font-semibold text-xs"
+                  style={{
+                    color: shapSum > 0 ? "var(--hazard-red)" : "var(--primary)",
+                  }}
+                >
+                  {formatSigned(shapSum, 4)}
+                </div>
+              </div>
+
+              <div>
+                <div className="uppercase tracking-wider text-[10px] text-[#7c93bc] mb-0.5">
+                  {isProbabilitySpace ? "Reconstructed P(PHA)" : "Reconstructed Score"}
+                </div>
+                <div className="text-[#eef3ff] font-semibold text-xs">
+                  {reconstructed != null
+                    ? isProbabilitySpace
+                      ? `${reconstructed.toFixed(4)} (${(reconstructed * 100).toFixed(1)}%)`
+                      : reconstructed.toFixed(4)
+                    : "—"}
+                </div>
+              </div>
+
+              <div>
+                <div className="uppercase tracking-wider text-[10px] text-[#7c93bc] mb-0.5">
+                  Output Space
+                </div>
+                <div className="text-[#eef3ff] font-semibold text-xs">
+                  {spaceLabel}
+                  {additivityDelta != null ? ` · Δ=${additivityDelta.toFixed(4)}` : ""}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
